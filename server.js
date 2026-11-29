@@ -360,65 +360,172 @@ const PAGE = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AFK Panel</title>
+<meta name="theme-color" content="#0a0505">
+<title>DRACO</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M8 50Q50 8 92 50Q50 92 8 50Z' fill='%23f5b041'/%3E%3Cpath d='M50 22Q58 50 50 78Q42 50 50 22Z' fill='%23100'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Cinzel:wght@500;700&family=Cairo:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
-  :root{--bg:#1e1f22;--card:#2b2d31;--line:#3f4147;--txt:#f2f3f5;--mut:#b5bac1;--acc:#5865f2;--ok:#23a55a;--warn:#f0b232;--bad:#f23f43}
+  :root{
+    --bg:#070404; --card:rgba(22,10,10,.72); --card2:rgba(12,6,6,.85);
+    --line:rgba(212,160,70,.22); --line2:rgba(212,160,70,.45);
+    --txt:#f6ead7; --mut:#b39a85;
+    --gold:#e8b45a; --gold2:#ffd98a; --ember:#e2471d; --blood:#8e1414;
+    --ok:#3ddc84; --warn:#ffb020; --bad:#ff3b3b; --acc:var(--ember);
+  }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,Tahoma,sans-serif;padding:16px}
-  .wrap{max-width:820px;margin:auto}
-  h1{font-size:22px;margin:8px 0 16px}
-  .card{background:var(--card);border-radius:12px;padding:16px;margin-bottom:14px}
-  h2{font-size:15px;margin:0 0 12px;color:var(--mut)}
-  input[type=password],textarea{width:100%;padding:11px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px;font-family:inherit}
-  textarea{min-height:70px;resize:vertical;-webkit-text-security:disc}
-  button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:9px 14px;font-size:14px;cursor:pointer}
-  button.red{background:var(--bad)} button.gray{background:var(--line)} button.green{background:var(--ok)}
-  button:disabled{opacity:.5;cursor:default}
-  .mt{margin-top:10px}
-  .acc{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-  .av{width:44px;height:44px;border-radius:50%;background:var(--line);flex:none;display:grid;place-items:center;font-weight:bold;overflow:hidden}
+  html{background:var(--bg)}
+  body{margin:0;min-height:100vh;color:var(--txt);font-family:'Cairo',system-ui,sans-serif;padding:16px;
+    background:
+      radial-gradient(ellipse 80% 50% at 50% -10%, rgba(180,30,10,.45), transparent 70%),
+      radial-gradient(ellipse 60% 40% at 50% 110%, rgba(140,20,10,.35), transparent 70%),
+      var(--bg);
+    background-attachment:fixed; overflow-x:hidden}
+  #embers{position:fixed;inset:0;pointer-events:none;z-index:0}
+  .wrap{position:relative;z-index:1;max-width:860px;margin:auto}
+
+  /* ---------- header ---------- */
+  .top{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0 22px}
+  .brand{display:flex;align-items:center;gap:14px}
+  .eye{width:58px;height:58px;flex:none;filter:drop-shadow(0 0 14px rgba(255,120,30,.55))}
+  .eye .pupil{transform-origin:50px 50px;animation:blink 7s infinite}
+  @keyframes blink{0%,94%,100%{transform:scaleX(1)}96%{transform:scaleX(.25)}}
+  .title{font-family:'Cinzel Decorative',serif;font-weight:900;font-size:34px;letter-spacing:6px;line-height:1;margin:0;
+    background:linear-gradient(180deg,#fff3cf 0%,var(--gold2) 30%,var(--gold) 55%,#9a5a1a 100%);
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+    filter:drop-shadow(0 0 18px rgba(232,140,40,.35))}
+  .sub{font-family:'Cinzel',serif;font-size:11px;letter-spacing:4px;color:var(--mut);margin-top:6px;direction:ltr;text-align:right}
+
+  /* ---------- cards ---------- */
+  .card{position:relative;background:linear-gradient(160deg,var(--card),var(--card2));
+    border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px;
+    box-shadow:0 10px 40px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,210,140,.06);
+    backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);transition:border-color .3s, box-shadow .3s}
+  .card:hover{border-color:var(--line2);box-shadow:0 10px 40px rgba(0,0,0,.6),0 0 24px rgba(226,71,29,.12)}
+  .card:before,.card:after{content:"";position:absolute;width:14px;height:14px;border:2px solid var(--gold);opacity:.7;pointer-events:none}
+  .card:before{top:-1px;right:-1px;border-left:0;border-bottom:0;border-top-right-radius:14px}
+  .card:after{bottom:-1px;left:-1px;border-right:0;border-top:0;border-bottom-left-radius:14px}
+  h2{font-size:14px;margin:0 0 14px;color:var(--gold);font-weight:800;display:flex;align-items:center;gap:8px;letter-spacing:.5px}
+  h2:before{content:"";width:8px;height:8px;transform:rotate(45deg);background:linear-gradient(135deg,var(--gold2),var(--ember));box-shadow:0 0 8px var(--ember)}
+
+  /* ---------- inputs & buttons ---------- */
+  input[type=password],textarea{width:100%;padding:12px 14px;border-radius:10px;border:1px solid var(--line);
+    background:rgba(0,0,0,.45);color:var(--txt);font-size:14px;font-family:inherit;outline:none;transition:.25s}
+  input[type=password]:focus,textarea:focus{border-color:var(--gold);box-shadow:0 0 0 3px rgba(232,180,90,.15),0 0 18px rgba(226,71,29,.2)}
+  textarea{min-height:76px;resize:vertical;-webkit-text-security:disc}
+  ::placeholder{color:#7d6656}
+  button{font-family:inherit;font-weight:700;color:#fff;border:1px solid rgba(255,200,120,.35);border-radius:10px;padding:9px 16px;font-size:14px;cursor:pointer;
+    background:linear-gradient(180deg,#f0632a,#b3260e);box-shadow:0 4px 14px rgba(200,50,15,.35),inset 0 1px 0 rgba(255,255,255,.2);
+    transition:transform .15s, box-shadow .2s, filter .2s}
+  button:hover{transform:translateY(-1px);filter:brightness(1.12);box-shadow:0 6px 20px rgba(230,70,20,.5),inset 0 1px 0 rgba(255,255,255,.25)}
+  button:active{transform:translateY(0)}
+  button.gray{background:linear-gradient(180deg,#2c1d18,#180f0c);border-color:var(--line);box-shadow:none;color:var(--txt)}
+  button.gray:hover{border-color:var(--gold);box-shadow:0 0 14px rgba(232,180,90,.2)}
+  button.green{background:linear-gradient(180deg,var(--gold2),#b9792a);color:#2a1406;border-color:#ffe2a8;box-shadow:0 4px 16px rgba(232,180,90,.35)}
+  button.red{background:linear-gradient(180deg,#c21d1d,#6e0b0b)}
+  button:disabled{opacity:.4;cursor:default;transform:none;filter:none}
+  .mt{margin-top:12px}
+
+  /* ---------- account card ---------- */
+  .acc{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+  .av{width:50px;height:50px;border-radius:50%;flex:none;display:grid;place-items:center;font-weight:800;overflow:hidden;
+    background:radial-gradient(circle at 30% 30%,#5a2416,#1a0a07);border:2px solid var(--gold);
+    box-shadow:0 0 0 3px rgba(0,0,0,.6),0 0 16px rgba(232,140,40,.35);color:var(--gold2);font-size:18px}
   .av img{width:100%;height:100%}
   .meta{flex:1;min-width:160px}
-  .meta b{display:block}
-  .meta small{color:var(--mut)}
+  .meta b{display:block;font-size:16px;letter-spacing:.3px}
+  .meta small{color:var(--mut);font-size:13px}
   .btns{display:flex;gap:6px;flex-wrap:wrap}
-  .opts{display:flex;gap:18px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--line);color:var(--mut);font-size:14px}
-  .opts label{display:flex;align-items:center;gap:6px;cursor:pointer}
-  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-left:5px;background:var(--mut)}
-  .dot.on{background:var(--ok)} .dot.mid{background:var(--warn)} .dot.err{background:var(--bad)}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;max-height:300px;overflow:auto}
-  .item{display:flex;align-items:center;gap:8px;padding:9px;border-radius:8px;background:var(--bg);cursor:pointer;border:2px solid transparent;font-size:14px;overflow:hidden}
-  .item.sel{border-color:var(--acc)}
-  .item img,.ph{width:30px;height:30px;border-radius:50%;flex:none;background:var(--line);display:grid;place-items:center;font-size:12px}
+  .opts{display:flex;gap:20px;flex-wrap:wrap;margin-top:14px;padding-top:14px;border-top:1px dashed var(--line);color:var(--mut);font-size:14px}
+  .opts label{display:flex;align-items:center;gap:8px;cursor:pointer}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-left:6px;background:#6b5a4e;vertical-align:middle}
+  .dot.on{background:var(--ok);box-shadow:0 0 10px var(--ok);animation:pulse 2s infinite}
+  .dot.mid{background:var(--warn);box-shadow:0 0 10px var(--warn)}
+  .dot.err{background:var(--bad);box-shadow:0 0 10px var(--bad)}
+  @keyframes pulse{50%{box-shadow:0 0 2px var(--ok)}}
+
+  /* ---------- server / channel picker ---------- */
+  .picker{margin-top:14px;padding-top:14px;border-top:1px dashed var(--line)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;max-height:300px;overflow:auto;padding:2px}
+  .grid::-webkit-scrollbar{width:6px}.grid::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px}
+  .item{display:flex;align-items:center;gap:8px;padding:9px;border-radius:10px;background:rgba(0,0,0,.4);cursor:pointer;
+    border:1px solid var(--line);font-size:14px;overflow:hidden;transition:.2s}
+  .item:hover{border-color:var(--line2);background:rgba(60,20,10,.45)}
+  .item.sel{border-color:var(--gold);background:linear-gradient(135deg,rgba(226,71,29,.25),rgba(232,180,90,.12));box-shadow:0 0 14px rgba(226,71,29,.3)}
+  .item img,.ph{width:30px;height:30px;border-radius:50%;flex:none;background:#2a1712;display:grid;place-items:center;font-size:12px;border:1px solid var(--line)}
   .item span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .cat{grid-column:1/-1;font-size:12px;color:var(--mut);margin-top:6px}
-  .err{color:var(--bad);font-size:14px;margin-top:8px;min-height:1em}
+  .cat{grid-column:1/-1;font-family:'Cinzel','Cairo',serif;font-size:11px;letter-spacing:1px;color:var(--gold);opacity:.8;margin-top:8px;text-transform:uppercase}
+
+  /* ---------- switch ---------- */
+  .switch{position:relative;width:40px;height:22px;flex:none}
+  .switch input{opacity:0;width:0;height:0}
+  .switch i{position:absolute;inset:0;background:#2a1a15;border:1px solid var(--line);border-radius:22px;transition:.25s}
+  .switch i:before{content:"";position:absolute;width:16px;height:16px;top:2px;right:2px;background:#8a7466;border-radius:50%;transition:.25s}
+  .switch input:checked+i{background:linear-gradient(90deg,#b3260e,#f0632a);border-color:#ffb27a;box-shadow:0 0 12px rgba(240,99,42,.5)}
+  .switch input:checked+i:before{transform:translateX(-18px);background:#fff3d6}
+
+  /* ---------- misc ---------- */
+  .err{color:#ff6b5b;font-size:14px;margin-top:8px;min-height:1em}
   .okm{color:var(--ok)}
   .hide{display:none!important}
-  .top{display:flex;justify-content:space-between;align-items:center;gap:8px}
-  .picker{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
-  .switch{position:relative;width:38px;height:22px;flex:none}
-  .switch input{opacity:0;width:0;height:0}
-  .switch i{position:absolute;inset:0;background:var(--line);border-radius:22px;transition:.2s}
-  .switch i:before{content:"";position:absolute;width:16px;height:16px;top:3px;right:3px;background:#fff;border-radius:50%;transition:.2s}
-  .switch input:checked+i{background:var(--ok)}
-  .switch input:checked+i:before{transform:translateX(-16px)}
-  code{word-break:break-all;font-size:12px;background:var(--bg);display:block;padding:8px;border-radius:6px;max-height:90px;overflow:auto}
+  code{word-break:break-all;font-size:12px;background:rgba(0,0,0,.5);border:1px solid var(--line);display:block;padding:10px;border-radius:8px;max-height:90px;overflow:auto;color:var(--gold2)}
+  .note{color:var(--mut);font-size:13px;line-height:1.8}
+
+  /* ---------- login ---------- */
+  #login{max-width:400px;margin:8vh auto 0;text-align:center;padding:30px 24px}
+  #login .eye{width:96px;height:96px;margin:0 auto 6px;display:block}
+  #login .title{font-size:42px}
+  #login .sub{text-align:center;margin-bottom:22px}
+  #login h2{justify-content:center}
+  #login button{width:100%}
+  body.locked .top{display:none}
+  footer{text-align:center;font-family:'Cinzel',serif;font-size:11px;letter-spacing:3px;color:#5e4a3e;padding:18px 0 6px}
+
+  @media (max-width:520px){.title{font-size:26px;letter-spacing:4px}.eye{width:46px;height:46px}.btns{width:100%}.btns button{flex:1}.btns .del{flex:0 0 auto;padding:9px 14px}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important}#embers{display:none}}
 </style>
 </head>
-<body><div class="wrap">
-  <div class="top"><h1>🎧 AFK Panel</h1><button id="logout" class="gray hide">خروج</button></div>
+<body class="locked">
+<canvas id="embers"></canvas>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <radialGradient id="iris" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#fff2b0"/><stop offset="35%" stop-color="#ffc341"/>
+      <stop offset="75%" stop-color="#e2541d"/><stop offset="100%" stop-color="#5a0d06"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffe6a8"/><stop offset="100%" stop-color="#8a4a14"/>
+    </linearGradient>
+    <symbol id="dragonEye" viewBox="0 0 100 100">
+      <path d="M50 4 L57 16 L70 9 L71 23 L85 21 L80 34 L94 38 L84 48 L94 58 L80 63 L85 77 L71 75 L70 89 L57 83 L50 96 L43 83 L30 89 L29 75 L15 77 L20 63 L6 58 L16 48 L6 38 L20 34 L15 21 L29 23 L30 9 L43 16 Z" fill="#1a0806" stroke="url(#rim)" stroke-width="2"/>
+      <path d="M14 50 Q50 14 86 50 Q50 86 14 50 Z" fill="url(#iris)" stroke="#2a0a04" stroke-width="2.5"/>
+      <g class="pupil"><path d="M50 26 Q58 50 50 74 Q42 50 50 26 Z" fill="#120302"/></g>
+      <ellipse cx="40" cy="40" rx="5" ry="3" fill="#fff" opacity=".55"/>
+    </symbol>
+  </defs>
+</svg>
+<div class="wrap">
+  <div class="top">
+    <div class="brand">
+      <svg class="eye"><use href="#dragonEye"/></svg>
+      <div><h1 class="title">DRACO</h1><div class="sub">AFK COMMAND</div></div>
+    </div>
+    <button id="logout" class="gray hide">خروج</button>
+  </div>
 
   <div id="login" class="card hide">
-    <h2>تسجيل الدخول</h2>
-    <input id="pw" type="password" placeholder="كلمة سر الموقع">
-    <button id="loginBtn" class="mt">دخول</button>
+    <svg class="eye"><use href="#dragonEye"/></svg>
+    <div class="title">DRACO</div>
+    <div class="sub">CLAN · AFK COMMAND</div>
+    <h2>بوابة الكلان</h2>
+    <input id="pw" type="password" placeholder="كلمة السر">
+    <button id="loginBtn" class="mt">ادخل العرين</button>
     <div id="loginErr" class="err"></div>
   </div>
 
   <div id="app" class="hide">
     <div class="card">
-      <h2>إضافة حسابات</h2>
+      <h2>استدعاء حسابات</h2>
       <textarea id="tk" placeholder="حط توكن، أو أكثر من توكن كل واحد في سطر"></textarea>
       <button id="addBtn" class="mt">إضافة</button>
       <div id="addMsg" class="err"></div>
@@ -428,12 +535,38 @@ const PAGE = `<!doctype html>
 
     <div class="card">
       <h2>نسخة احتياطية</h2>
-      <div style="color:var(--mut);font-size:13px">إذا الاستضافة مسحت البيانات بعد ريستارت، انسخ هذا النص وحطه في متغير <b>ACCOUNTS</b> في إعدادات الاستضافة. فيه التوكنات، فلا تعطيه لأحد.</div>
+      <div class="note">إذا الاستضافة مسحت البيانات بعد ريستارت، انسخ هذا النص وحطه في متغير <b style="color:var(--gold2)">ACCOUNTS</b> في إعدادات الاستضافة. فيه التوكنات، فلا تعطيه لأحد.</div>
       <button id="expBtn" class="gray mt">إظهار النص</button>
       <code id="expOut" class="hide mt"></code>
     </div>
   </div>
+  <footer>⟡ DRACO CLAN ⟡</footer>
 </div>
+<script>
+// floating embers background
+(function(){
+  const c = document.getElementById('embers'); if (!c) return;
+  const x = c.getContext('2d'); let W, H, P = [];
+  const size = () => { W = c.width = innerWidth; H = c.height = innerHeight; };
+  size(); addEventListener('resize', size);
+  const N = Math.min(70, Math.floor(innerWidth / 14));
+  const spawn = (init) => ({ x: Math.random()*W, y: init ? Math.random()*H : H + 10, r: Math.random()*2 + .6,
+    vy: Math.random()*.6 + .25, vx: (Math.random()-.5)*.3, life: Math.random()*Math.PI*2, hue: 15 + Math.random()*30 });
+  for (let i = 0; i < N; i++) P.push(spawn(true));
+  (function loop(){
+    x.clearRect(0,0,W,H);
+    for (const p of P) {
+      p.y -= p.vy; p.life += .03; p.x += p.vx + Math.sin(p.life)*.3;
+      if (p.y < -10) Object.assign(p, spawn(false));
+      const a = Math.max(0, Math.min(1, p.y / H)) * (.6 + .4*Math.sin(p.life*2));
+      x.beginPath(); x.arc(p.x, p.y, p.r, 0, 6.283);
+      x.fillStyle = 'hsla(' + p.hue + ',100%,60%,' + a + ')';
+      x.shadowColor = 'hsla(' + p.hue + ',100%,55%,1)'; x.shadowBlur = 8; x.fill();
+    }
+    requestAnimationFrame(loop);
+  })();
+})();
+</script>
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -449,6 +582,7 @@ async function call(path, body, method){
   return d;
 }
 function show(authed){
+  document.body.classList.toggle('locked', !authed);
   $('login').classList.toggle('hide', authed);
   $('app').classList.toggle('hide', !authed);
   $('logout').classList.toggle('hide', !authed);
