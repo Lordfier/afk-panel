@@ -1,4 +1,4 @@
-// Discord AFK Voice Panel - multi account
+// DRACO - Discord AFK Voice Panel (multi account, clan members, role gate)
 // Node.js 22+ (built-in fetch & WebSocket) - no dependencies
 const http = require('http');
 const crypto = require('crypto');
@@ -11,40 +11,189 @@ if (!SITE_PASSWORD) {
   console.error('ERROR: set SITE_PASSWORD environment variable');
   process.exit(1);
 }
-const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
+const WEAK_ADMIN_PASS = SITE_PASSWORD.length < 12;
+if (WEAK_ADMIN_PASS) console.warn('WARNING: SITE_PASSWORD is short. Use 12+ characters.');
+const DATA_DIR = process.env.DATA_DIR || __dirname;
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const LEGACY_FILE = path.join(DATA_DIR, 'accounts.json');
+const TZ = process.env.TZ_NAME || 'Africa/Cairo';
+const CLIENT_ID = process.env.DISCORD_CLIENT_ID || '';
+const CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
+const OAUTH_ON = !!(CLIENT_ID && CLIENT_SECRET);
 const API = 'https://discord.com/api/v10';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isId = (s) => /^\d{5,25}$/.test(String(s || ''));
+const WEBHOOK_RE = /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/;
+
+// ---------------- time helpers ----------------
+function nowLocal() {
+  const f = new Intl.DateTimeFormat('en-GB', {
+    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  const p = Object.fromEntries(f.formatToParts(new Date()).map((x) => [x.type, x.value]));
+  return { day: p.year + '-' + p.month + '-' + p.day, min: (+p.hour) * 60 + (+p.minute) };
+}
+const hm = (s) => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || '')); return m ? (+m[1]) * 60 + (+m[2]) : null; };
+const UNIT_MS = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
+const UNIT_AR = { s: 'ثانية', m: 'دقيقة', h: 'ساعة', d: 'يوم' };
+function normDelay(d) {
+  const u = d && UNIT_MS[d.u] ? d.u : 's';
+  let v = Math.floor(Number(d && d.v));
+  if (!Number.isFinite(v) || v < 1) v = 5;
+  let ms = v * UNIT_MS[u];
+  if (ms < 5000) { ms = 5000; v = Math.ceil(5000 / UNIT_MS[u]); }
+  if (ms > 62 * 86400000) v = Math.floor(62 * 86400000 / UNIT_MS[u]);
+  return { v, u };
+}
+const delayMs = (d) => { const n = normDelay(d); return Math.max(5000, n.v * UNIT_MS[n.u]); };
+const UNIT_FORMS = { s: ['ثانية', 'ثانيتين', 'ثواني'], m: ['دقيقة', 'دقيقتين', 'دقائق'], h: ['ساعة', 'ساعتين', 'ساعات'], d: ['يوم', 'يومين', 'أيام'] };
+const fmtDelay = (d) => {
+  const n = normDelay(d), f = UNIT_FORMS[n.u];
+  if (n.v === 1) return f[0];
+  if (n.v === 2) return f[1];
+  return n.v + ' ' + (n.v <= 10 ? f[2] : f[0]);
+};
+function inWindow(min, start, end) {
+  if (start === null || end === null || start === end) return false;
+  return start < end ? (min >= start && min < end) : (min >= start || min < end);
+}
+
+// ---------------- state ----------------
+let accounts = [];
+let members = [];   // {id, username, avatar, passHash, salt, webhook, createdAt, lastLogin, oauth:{access, refresh, exp}, lastCheck}
+let settings = { gate: { guildId: '', guildName: '', roleId: '', roleName: '', roleColor: 0 }, maxPerMember: 5, webhook: '' };
+let events = [];
+
+let saveTimer = null;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try { fs.writeFileSync(STATE_FILE, JSON.stringify(snapshot())); } catch (e) { console.error('save failed', e.message); }
+  }, 800);
+}
+function snapshot() {
+  return { v: 3, accounts: accounts.map((a) => a.toJSON()), members, settings, events: events.slice(-300) };
+}
+
+// ---------------- webhooks ----------------
+const whQ = []; let whBusy = false;
+function webhook(url, embed) {
+  if (!url || !WEBHOOK_RE.test(url)) return;
+  whQ.push({ url, embed }); pump();
+}
+async function pump() {
+  if (whBusy) return; whBusy = true;
+  while (whQ.length) {
+    const { url, embed } = whQ.shift();
+    try {
+      const r = await fetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'DRACO', embeds: [embed] }),
+      });
+      if (r.status === 429) { const j = await r.json().catch(() => ({})); await sleep((j.retry_after || 2) * 1000); }
+    } catch {}
+    await sleep(1100);
+  }
+  whBusy = false;
+}
+
+// ---------------- event log ----------------
+const EV_COLOR = { join: 0x46e08f, kick: 0xff4040, token: 0xff4040, moved: 0xffb020, sched: 0xe8b45a, role: 0xee5a24, info: 0xa8907c, rejoin: 0x46e08f };
+const EV_TITLE = { join: '🟢 دخل الروم', kick: '🔴 انطرد / فصل من الروم', token: '⛔ التوكن غير صالح', moved: '🟠 انسحب لروم ثاني', sched: '⏰ الجدولة', role: '🛡️ الرتبة', info: 'ℹ️', rejoin: '🔁 رجع للروم' };
+function log(acc, type, text, opts = {}) {
+  const e = {
+    t: Date.now(), type, text,
+    acc: acc ? acc.id : null, name: acc ? acc.username : (opts.name || ''),
+    owner: acc ? acc.owner : (opts.owner || 'admin'),
+  };
+  events.push(e);
+  if (events.length > 400) events = events.slice(-300);
+  save();
+  if (opts.webhook === false) return;
+  const embed = {
+    title: EV_TITLE[type] || type,
+    description: (e.name ? '**' + e.name + '**\n' : '') + text,
+    color: EV_COLOR[type] || 0xe8b45a,
+    timestamp: new Date(e.t).toISOString(),
+    footer: { text: 'DRACO' },
+  };
+  if (settings.webhook) webhook(settings.webhook, embed);
+  if (e.owner !== 'admin') {
+    const m = members.find((x) => x.id === e.owner);
+    if (m && m.webhook && m.webhook !== settings.webhook) webhook(m.webhook, embed);
+  }
+}
 
 // =============== Account (one gateway connection each) ===============
 class Account {
   constructor(cfg) {
     this.id = cfg.id || crypto.randomBytes(6).toString('hex');
     this.token = cfg.token;
+    this.owner = cfg.owner || 'admin';
     this.username = cfg.username || '';
     this.avatar = cfg.avatar || null;
-    this.target = cfg.target || null; // {guildId, channelId, guildName, channelName}
+    this.userId = cfg.userId || null;
+    this.target = cfg.target || null;
     this.mute = cfg.mute !== false;
     this.deaf = cfg.deaf !== false;
     this.autoRejoin = cfg.autoRejoin !== false;
     this.running = !!cfg.running;
+    this.presence = ['online', 'idle', 'dnd', 'invisible'].includes(cfg.presence) ? cfg.presence : 'online';
+    this.customText = cfg.customText || '';
+    this.customEmoji = cfg.customEmoji || '';
+    this.schedule = cfg.schedule || { on: false, start: '20:00', end: '04:00' };
+    this.stats = cfg.stats || { totalMs: 0, dayKey: '', dayMs: 0 };
+    this.rejoinDelay = normDelay(cfg.rejoinDelay || { v: 5, u: 's' });
+    this.rejoinAt = Number(cfg.rejoinAt) || 0;
     this.status = 'idle';
     this.inVoice = false;
-    this.ws = null; this.hb = null; this.rt = null; this.seq = null; this.userId = null;
+    this.voiceSince = null; this._lt = 0; this._announced = false; this._leftAt = 0; this._schedIn = undefined;
+    this.guildCache = null;
+    this.ws = null; this.hb = null; this.rt = null; this.seq = null;
   }
 
-  toJSON() { // what gets saved
+  toJSON() {
     return {
-      id: this.id, token: this.token, username: this.username, avatar: this.avatar,
-      target: this.target, mute: this.mute, deaf: this.deaf,
-      autoRejoin: this.autoRejoin, running: this.running,
+      id: this.id, token: this.token, owner: this.owner, username: this.username, avatar: this.avatar, userId: this.userId,
+      target: this.target, mute: this.mute, deaf: this.deaf, autoRejoin: this.autoRejoin, running: this.running,
+      presence: this.presence, customText: this.customText, customEmoji: this.customEmoji,
+      schedule: this.schedule, stats: this.stats, rejoinDelay: this.rejoinDelay, rejoinAt: this.rejoinAt,
     };
   }
 
-  view() { // what the browser sees (no token)
-    return {
+  view(withOwner) {
+    this.flushStats();
+    const today = nowLocal().day;
+    const v = {
       id: this.id, username: this.username, avatar: this.avatar, target: this.target,
       mute: this.mute, deaf: this.deaf, autoRejoin: this.autoRejoin,
       running: this.running, status: this.status, inVoice: this.inVoice,
+      presence: this.presence, customText: this.customText, customEmoji: this.customEmoji, schedule: this.schedule,
+      rejoinDelay: this.rejoinDelay, rejoinAt: this.running ? this.rejoinAt : 0,
+      stats: { totalMs: this.stats.totalMs, dayMs: this.stats.dayKey === today ? this.stats.dayMs : 0, since: this.voiceSince },
+      owner: this.owner,
     };
+    if (withOwner) {
+      const m = this.owner === 'admin' ? null : members.find((x) => x.id === this.owner);
+      v.ownerName = m ? m.username : (this.owner === 'admin' ? '' : 'عضو محذوف');
+    }
+    return v;
+  }
+
+  // ---- uptime ----
+  flushStats() {
+    if (!this.voiceSince) return;
+    const now = Date.now(), d = Math.max(0, now - this._lt); this._lt = now;
+    const day = nowLocal().day;
+    if (this.stats.dayKey !== day) { this.stats.dayKey = day; this.stats.dayMs = 0; }
+    this.stats.dayMs += d; this.stats.totalMs += d;
+  }
+  setInVoice(v) {
+    if (v === this.inVoice) return;
+    if (v) { this.inVoice = true; this.voiceSince = Date.now(); this._lt = this.voiceSince; }
+    else { this.flushStats(); this.inVoice = false; this.voiceSince = null; this._leftAt = Date.now(); save(); }
   }
 
   async api(p) {
@@ -52,17 +201,27 @@ class Account {
     if (!r.ok) throw new Error('Discord API error ' + r.status);
     return r.json();
   }
-
-  send(op, d) {
-    if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify({ op, d }));
+  async guildIds() {
+    if (this.guildCache && Date.now() - this.guildCache.t < 5 * 60000) return this.guildCache.ids;
+    const g = await this.api('/users/@me/guilds');
+    this.guildCache = { t: Date.now(), ids: new Set(g.map((x) => x.id)) };
+    return this.guildCache.ids;
   }
+
+  send(op, d) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify({ op, d })); }
+
+  activities() {
+    if (!this.customText && !this.customEmoji) return [];
+    const a = { type: 4, name: 'Custom Status', state: this.customText || '' };
+    if (this.customEmoji) a.emoji = { name: this.customEmoji };
+    return [a];
+  }
+  presencePayload() { return { status: this.presence, since: 0, activities: this.activities(), afk: false }; }
+  updatePresence() { if (this.status === 'connected') this.send(3, this.presencePayload()); }
 
   joinVoice() {
     if (!this.target) return;
-    this.send(4, {
-      guild_id: this.target.guildId, channel_id: this.target.channelId,
-      self_mute: this.mute, self_deaf: this.deaf,
-    });
+    this.send(4, { guild_id: this.target.guildId, channel_id: this.target.channelId, self_mute: this.mute, self_deaf: this.deaf });
   }
 
   closeSocket() {
@@ -72,25 +231,40 @@ class Account {
       try { this.ws.close(); } catch {}
       this.ws = null;
     }
-    this.inVoice = false;
+    this.setInVoice(false);
   }
 
   start() {
-    this.running = true;
+    this.running = true; this._announced = false; this.rejoinAt = 0;
+    if (this.status === 'left' || this.status === 'waiting') this.status = 'idle';
     if (this.ws && this.ws.readyState === 1 && this.status === 'connected') this.joinVoice();
     else this.connect();
+    save();
   }
 
   stop() {
-    this.running = false;
+    this.running = false; this.rejoinAt = 0;
     if (this.target) this.send(4, { guild_id: this.target.guildId, channel_id: null, self_mute: false, self_deaf: false });
-    setTimeout(() => { if (!this.running) { this.closeSocket(); this.status = 'idle'; } }, 1000);
+    this.setInVoice(false);
+    setTimeout(() => { if (!this.running) { this.closeSocket(); if (this.status !== 'invalid token') this.status = 'idle'; } }, 1000);
+    save();
+  }
+
+  // wait the configured delay, then go back to the room
+  scheduleRejoin() {
+    const ms = delayMs(this.rejoinDelay);
+    this.rejoinAt = Date.now() + ms;
+    if (ms > 120000) {
+      // long wait: drop the connection to save resources, reconnect when it's time
+      this.status = 'waiting';
+      setTimeout(() => { if (this.running && this.status === 'waiting') this.closeSocket(); }, 500);
+    }
+    save();
   }
 
   connect() {
     this.closeSocket();
-    this.status = 'connecting';
-    this.seq = null;
+    this.status = 'connecting'; this.seq = null;
     const ws = new WebSocket('wss://gateway.discord.gg/?v=10&encoding=json');
     this.ws = ws;
 
@@ -99,38 +273,49 @@ class Account {
       try { p = JSON.parse(ev.data); } catch { return; }
       if (p.s) this.seq = p.s;
 
-      if (p.op === 10) { // Hello
+      if (p.op === 10) {
         clearInterval(this.hb);
         this.hb = setInterval(() => this.send(1, this.seq), p.d.heartbeat_interval);
         this.send(2, {
           token: this.token,
           properties: { os: 'Windows', browser: 'Chrome', device: '' },
-          presence: { status: 'online', since: 0, activities: [], afk: false },
+          presence: this.presencePayload(),
         });
-      } else if (p.op === 7 || p.op === 9) { // reconnect / invalid session
+      } else if (p.op === 7 || p.op === 9) {
         try { ws.close(); } catch {}
       } else if (p.op === 0) {
         if (p.t === 'READY') {
           this.userId = p.d.user.id;
           this.username = p.d.user.username;
           this.status = 'connected';
-          this.joinVoice();
+          if (!(this.rejoinAt > Date.now())) this.joinVoice();
         } else if (p.t === 'VOICE_STATE_UPDATE' && p.d.user_id === this.userId && this.target) {
           const ch = p.d.channel_id;
           if (ch === this.target.channelId) {
-            this.inVoice = true;
+            if (!this.inVoice) {
+              const quick = this._announced && this._leftAt && Date.now() - this._leftAt < 90000;
+              this.setInVoice(true);
+              if (!this._announced) log(this, 'join', 'دخل ' + (this.target.channelName || 'الروم') + (this.target.guildName ? ' في ' + this.target.guildName : ''));
+              else if (!quick) log(this, 'rejoin', 'رجع للروم بعد انقطاع');
+              this._announced = true;
+            }
           } else {
-            this.inVoice = false;
+            const wasIn = this.inVoice;
+            this.setInVoice(false);
             if (!this.running) return;
-            if (this.autoRejoin) {
-              // kicked / disconnected / moved -> go back
-              setTimeout(() => { if (this.running) this.joinVoice(); }, 5000);
-            } else if (!ch) {
-              // kicked and auto-rejoin is OFF -> stop this account
-              this.running = false;
-              this.status = 'left';
-              save();
-              setTimeout(() => { if (!this.running) this.closeSocket(); }, 500);
+            if (this.rejoinAt > Date.now()) return; // already waiting
+            if (ch) {
+              if (wasIn) log(this, 'moved', 'أحد سحبه لروم ثاني' + (this.autoRejoin ? '، بيرجع لرومه بعد ' + fmtDelay(this.rejoinDelay) : ''));
+              if (this.autoRejoin) this.scheduleRejoin();
+            } else {
+              if (this.autoRejoin) {
+                if (wasIn) log(this, 'kick', 'انطرد أو انفصل من الروم، بيرجع بعد ' + fmtDelay(this.rejoinDelay));
+                this.scheduleRejoin();
+              } else {
+                log(this, 'kick', 'انطرد من الروم، والرجوع التلقائي مقفل فتوقف');
+                this.running = false; this.status = 'left'; save();
+                setTimeout(() => { if (!this.running) this.closeSocket(); }, 500);
+              }
             }
           }
         }
@@ -139,151 +324,547 @@ class Account {
 
     ws.onclose = (ev) => {
       clearInterval(this.hb);
-      this.inVoice = false;
-      if (ev.code === 4004) { this.status = 'invalid token'; this.running = false; save(); return; }
-      if (this.running) {
-        // network drop / Discord asked to reconnect -> always reconnect while running
-        this.status = 'reconnecting';
-        this.rt = setTimeout(() => this.connect(), 5000);
-      } else if (this.status !== 'left') {
-        this.status = 'idle';
+      this.setInVoice(false);
+      if (ev.code === 4004) {
+        this.status = 'invalid token'; this.running = false; save();
+        log(this, 'token', 'التوكن صار غير صالح، غالباً تغيرت كلمة السر. احذف الحساب وأضفه بالتوكن الجديد');
+        return;
       }
+      if (this.running) { this.status = 'reconnecting'; this.rt = setTimeout(() => this.connect(), 5000); }
+      else if (this.status !== 'left') this.status = 'idle';
     };
     ws.onerror = () => {};
   }
 }
 
-// =============== Storage ===============
-let accounts = [];
-
-function save() {
-  try { fs.writeFileSync(DATA_FILE, JSON.stringify(accounts.map((a) => a.toJSON()))); } catch {}
-}
-
+// ---------------- load ----------------
 function load() {
-  let list = [];
-  try { list = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch {}
-  if (!list.length && process.env.ACCOUNTS) {
-    // backup from env var (base64 JSON from the "export" button)
-    try { list = JSON.parse(Buffer.from(process.env.ACCOUNTS, 'base64').toString('utf8')); } catch {
-      console.error('ACCOUNTS env var is not valid');
+  let st = null;
+  try { st = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch {}
+  if (!st) {
+    let list = null;
+    try { list = JSON.parse(fs.readFileSync(LEGACY_FILE, 'utf8')); } catch {}
+    const env = process.env.BACKUP || process.env.ACCOUNTS;
+    if (!list && env) {
+      try {
+        const j = JSON.parse(Buffer.from(env, 'base64').toString('utf8'));
+        if (Array.isArray(j)) list = j; else st = j;
+      } catch { console.error('BACKUP/ACCOUNTS env var is not valid'); }
     }
+    if (!st && list) st = { accounts: list };
   }
-  accounts = list.filter((c) => c && c.token).map((c) => new Account(c));
-  // start running ones, staggered to avoid rate limits
-  accounts.filter((a) => a.running).forEach((a, i) => setTimeout(() => a.connect(), i * 6000));
+  st = st || {};
+  members = Array.isArray(st.members) ? st.members : [];
+  settings = Object.assign(settings, st.settings || {});
+  settings.gate = Object.assign({ guildId: '', guildName: '', roleId: '', roleName: '', roleColor: 0 }, settings.gate || {});
+  events = Array.isArray(st.events) ? st.events : [];
+  accounts = (st.accounts || []).filter((c) => c && c.token).map((c) => new Account(c));
+  let i = 0;
+  for (const a of accounts.filter((x) => x.running)) {
+    a._announced = true;
+    if (a.rejoinAt > Date.now() + 120000) { a.status = 'waiting'; continue; }
+    setTimeout(() => { if (a.running) a.connect(); }, (i++) * 6000);
+  }
+  save();
 }
 
-const find = (id) => accounts.find((a) => a.id === id);
+// ---------------- background jobs ----------------
+setInterval(() => { accounts.forEach((a) => a.flushStats()); }, 15000);
+setInterval(() => save(), 60000);
 
-// =============== HTTP helpers ===============
-const sessions = new Set();
-let loginFails = 0;
+// delayed auto-rejoin
+setInterval(() => {
+  const now = Date.now();
+  let k = 0;
+  for (const a of accounts) {
+    if (!a.running || !a.rejoinAt || a.rejoinAt > now) continue;
+    a.rejoinAt = 0;
+    if (a.ws && a.ws.readyState === 1 && a.status === 'connected') a.joinVoice();
+    else { a.status = 'connecting'; setTimeout(() => { if (a.running) a.connect(); }, (k++) * 6000); }
+    save();
+  }
+}, 3000);
 
-function readBody(req) {
+// schedule: start/stop on window edges
+setInterval(() => {
+  const { min } = nowLocal();
+  for (const a of accounts) {
+    const s = a.schedule;
+    if (!s || !s.on || !a.target || a.status === 'invalid token') { a._schedIn = undefined; continue; }
+    const inW = inWindow(min, hm(s.start), hm(s.end));
+    if (inW && a._schedIn !== true && !a.running) { a.start(); log(a, 'sched', 'بدأ حسب الجدول (' + s.start + ' ← ' + s.end + ')'); }
+    if (!inW && a._schedIn === true && a.running) { a.stop(); log(a, 'sched', 'طلع حسب الجدول'); }
+    a._schedIn = inW;
+  }
+}, 20000);
+
+// ---------------- members / OAuth ----------------
+function hashPass(pw, salt) { return crypto.scryptSync(String(pw), salt, 32).toString('hex'); }
+function roleHex(c) { return c ? '#' + Number(c).toString(16).padStart(6, '0') : '#99aab5'; }
+
+async function oauthToken(params) {
+  const r = await fetch('https://discord.com/api/oauth2/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: CLIENT_ID, client_secret: CLIENT_SECRET, ...params }),
+  });
+  if (!r.ok) { const e = new Error('oauth ' + r.status); e.status = r.status; throw e; }
+  return r.json();
+}
+// returns access token | false (access revoked by user) | null (temporary error)
+async function memberAccess(m) {
+  if (!m.oauth) return false;
+  if (Date.now() > m.oauth.exp - 60000) {
+    try {
+      const t = await oauthToken({ grant_type: 'refresh_token', refresh_token: m.oauth.refresh });
+      m.oauth = { access: t.access_token, refresh: t.refresh_token, exp: Date.now() + t.expires_in * 1000 };
+      save();
+    } catch (e) { return e.status === 400 || e.status === 401 ? false : null; }
+  }
+  return m.oauth.access;
+}
+// true = has role, false = no role, null = could not check
+async function hasRole(access) {
+  const g = settings.gate;
+  if (!g.guildId || !g.roleId) return false;
+  const r = await fetch(API + '/users/@me/guilds/' + g.guildId + '/member', { headers: { Authorization: 'Bearer ' + access } });
+  if (r.status === 404 || r.status === 403 || r.status === 401) return false;
+  if (!r.ok) return null;
+  const j = await r.json();
+  return Array.isArray(j.roles) && j.roles.includes(g.roleId);
+}
+async function recheck(m) {
+  const acc = await memberAccess(m);
+  if (acc === null) return true; // Discord hiccup: don't punish
+  const ok = acc ? await hasRole(acc).catch(() => null) : false;
+  if (ok === null) return true;
+  m.lastCheck = Date.now();
+  if (!ok) revoke(m, 'انسحبت منه الرتبة، فانطرد من الموقع ووقفت حساباته');
+  save();
+  return ok;
+}
+function revoke(m, reason) {
+  for (const [sid, s] of sessions) if (s.kind === 'member' && s.id === m.id) sessions.delete(sid);
+  accounts.filter((a) => a.owner === m.id && a.running).forEach((a) => a.stop());
+  m.revoked = true;
+  log(null, 'role', reason, { name: m.username, owner: m.id });
+}
+setInterval(async () => {
+  for (const m of members) {
+    if (m.revoked) continue;
+    const active = accounts.some((a) => a.owner === m.id && a.running) || [...sessions.values()].some((s) => s.id === m.id);
+    if (active && Date.now() - (m.lastCheck || 0) > 15 * 60000) { await recheck(m); await sleep(1500); }
+  }
+}, 5 * 60000);
+
+// ---------------- HTTP helpers ----------------
+const SESSION_MS = 7 * 86400000;
+const sessions = new Map();  // sid -> {kind:'admin'|'member', id, exp}
+const pending = new Map();   // pid -> {member data, exp}
+const newSid = () => crypto.randomBytes(32).toString('base64url');
+function getSession(sid) {
+  if (!sid || sid.length > 100) return null;
+  const s = sessions.get(sid);
+  if (!s) return null;
+  if (s.exp < Date.now()) { sessions.delete(sid); return null; }
+  return s;
+}
+function clientIp(req) {
+  const real = req.headers['x-real-ip'];
+  if (real) return String(real).trim();
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+  return xff.length ? xff[xff.length - 1] : (req.socket.remoteAddress || '?');
+}
+// simple per-IP rate limiter
+const rl = new Map();
+function bucket(req, key, winMs) {
+  const k = key + '|' + clientIp(req), now = Date.now();
+  let e = rl.get(k);
+  if (!e || e.reset < now) { e = { n: 0, reset: now + winMs }; rl.set(k, e); }
+  return e;
+}
+let globalFails = { n: 0, reset: 0 };
+function failGlobal() {
+  const now = Date.now();
+  if (globalFails.reset < now) globalFails = { n: 0, reset: now + 60000 };
+  globalFails.n++;
+}
+const tooManyGlobal = () => globalFails.reset > Date.now() && globalFails.n >= 30;
+setInterval(() => { const n = Date.now(); for (const [k, v] of rl) if (v.reset < n) rl.delete(k); }, 10 * 60000);
+
+function readBody(req, limit = 200000) {
   return new Promise((resolve) => {
-    let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 1e6) req.destroy(); });
-    req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch { resolve({}); } });
+    let data = '', done = false;
+    req.on('data', (c) => { data += c; if (data.length > limit && !done) { done = true; resolve({}); req.destroy(); } });
+    req.on('end', () => {
+      if (done) return;
+      try { const j = JSON.parse(data || '{}'); resolve(j && typeof j === 'object' && !Array.isArray(j) ? j : {}); } catch { resolve({}); }
+    });
   });
 }
 function cookies(req) {
   const out = {};
   (req.headers.cookie || '').split(';').forEach((c) => {
     const i = c.indexOf('=');
-    if (i > 0) out[c.slice(0, i).trim()] = decodeURIComponent(c.slice(i + 1).trim());
+    if (i > 0) { try { out[c.slice(0, i).trim().replace(/^__Host-/, '')] = decodeURIComponent(c.slice(i + 1).trim()); } catch {} }
   });
   return out;
 }
 function json(res, code, obj, headers = {}) {
-  res.writeHead(code, { 'Content-Type': 'application/json', ...headers });
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SEC_HEADERS, ...headers });
   res.end(JSON.stringify(obj));
 }
+function redirect(res, to, headers = {}) { res.writeHead(302, { Location: to, 'Cache-Control': 'no-store', ...SEC_HEADERS, ...headers }); res.end(); }
 function safeEqual(a, b) {
   const ha = crypto.createHash('sha256').update(String(a)).digest();
   const hb = crypto.createHash('sha256').update(String(b)).digest();
   return crypto.timingSafeEqual(ha, hb);
 }
-const isId = (s) => /^\d{5,25}$/.test(String(s || ''));
-
+const ck = (name, val, age) => '__Host-' + name + '=' + val + '; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=' + age;
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+};
+function baseUrl(req) {
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, '');
+  const proto = (req.headers['x-forwarded-proto'] || 'https').split(',')[0];
+  return proto + '://' + (req.headers['x-forwarded-host'] || req.headers.host);
+}
 async function checkToken(t) {
   const r = await fetch(API + '/users/@me', { headers: { Authorization: t } });
   if (!r.ok) return null;
   return r.json();
+}
+const avatarUrl = (id, hash) => hash ? 'https://cdn.discordapp.com/avatars/' + id + '/' + hash + '.png?size=64' : null;
+function publicRole() {
+  const g = settings.gate;
+  return g.roleId ? { name: g.roleName || 'رتبة', color: roleHex(g.roleColor), guild: g.guildName } : null;
 }
 
 // =============== Server ===============
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
-  const authed = sessions.has(cookies(req).sid);
-
-  if (req.method === 'GET' && p === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(PAGE);
-  }
-  if (p === '/health') { res.writeHead(200); return res.end('ok'); }
-
-  if (req.method === 'POST' && p === '/api/login') {
-    if (loginFails >= 5) return json(res, 429, { error: 'محاولات كثيرة، انتظر دقيقة' });
-    const { password } = await readBody(req);
-    if (!password || !safeEqual(password, SITE_PASSWORD)) {
-      loginFails++; setTimeout(() => loginFails--, 60000);
-      return json(res, 401, { error: 'كلمة السر غلط' });
-    }
-    const sid = crypto.randomBytes(32).toString('hex');
-    sessions.add(sid);
-    return json(res, 200, { ok: true }, {
-      'Set-Cookie': `sid=${sid}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000`,
-    });
-  }
-
-  if (!p.startsWith('/api/')) { res.writeHead(404); return res.end(); }
-  if (!authed) return json(res, 401, { error: 'unauthorized' });
+  const ckz = cookies(req);
+  const sess = getSession(ckz.sid);
 
   try {
+    if (req.method === 'GET' && p === '/') {
+      const nonce = crypto.randomBytes(16).toString('base64');
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SEC_HEADERS,
+        'Content-Security-Policy': "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+          "font-src https://fonts.gstatic.com; img-src 'self' data: https://cdn.discordapp.com; connect-src 'self'; " +
+          "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+      });
+      return res.end(PAGE.replace(/<script>/g, '<script nonce="' + nonce + '">'));
+    }
+    if (p === '/health') { res.writeHead(200, SEC_HEADERS); return res.end('ok'); }
+
+    // general rate limit: 240 requests / minute / IP
+    const gb = bucket(req, 'all', 60000);
+    if (++gb.n > 240) return json(res, 429, { error: 'طلبات كثيرة، تمهل شوي' });
+
+    // CSRF: every state-changing API call must come from our page
+    if (p.startsWith('/api/') && req.method !== 'GET') {
+      const origin = req.headers.origin;
+      let originHost = null;
+      try { originHost = origin ? new URL(origin).host : null; } catch { originHost = 'bad'; }
+      const myHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+      if (req.headers['x-draco'] !== '1' || (originHost && originHost !== myHost)) return json(res, 403, { error: 'forbidden' });
+      if (!String(req.headers['content-type'] || '').startsWith('application/json')) return json(res, 415, { error: 'bad content type' });
+    }
+
+    // ---------- Discord OAuth ----------
+    if (req.method === 'GET' && p === '/auth/discord') {
+      if (!OAUTH_ON || !settings.gate.roleId) return redirect(res, '/?err=oauth');
+      const state = crypto.randomBytes(16).toString('hex');
+      const q = new URLSearchParams({
+        client_id: CLIENT_ID, response_type: 'code', redirect_uri: baseUrl(req) + '/auth/callback',
+        scope: 'identify guilds.members.read', state, prompt: 'none',
+      });
+      return redirect(res, 'https://discord.com/oauth2/authorize?' + q, { 'Set-Cookie': ck('ostate', state, 600) });
+    }
+    if (req.method === 'GET' && p === '/auth/callback') {
+      const ob = bucket(req, 'oauth', 10 * 60000);
+      if (++ob.n > 20) return redirect(res, '/?err=rate');
+      if (url.searchParams.get('error')) return redirect(res, '/?err=cancel');
+      const code = url.searchParams.get('code'), state = url.searchParams.get('state');
+      if (!code || !state || code.length > 200 || !ckz.ostate || !safeEqual(state, ckz.ostate)) return redirect(res, '/?err=state');
+      let t;
+      try { t = await oauthToken({ grant_type: 'authorization_code', code, redirect_uri: baseUrl(req) + '/auth/callback' }); }
+      catch { return redirect(res, '/?err=oauth'); }
+      const ur = await fetch(API + '/users/@me', { headers: { Authorization: 'Bearer ' + t.access_token } });
+      if (!ur.ok) return redirect(res, '/?err=oauth');
+      const u = await ur.json();
+      const ok = await hasRole(t.access_token).catch(() => null);
+      if (ok !== true) return redirect(res, '/?denied=' + (ok === null ? 'err' : '1'), { 'Set-Cookie': ck('ostate', '', 0) });
+      const pid = crypto.randomBytes(24).toString('hex');
+      pending.set(pid, {
+        exp: Date.now() + 10 * 60000, id: u.id, username: u.global_name || u.username, avatar: avatarUrl(u.id, u.avatar),
+        oauth: { access: t.access_token, refresh: t.refresh_token, exp: Date.now() + t.expires_in * 1000 },
+      });
+      return redirect(res, '/?step=pass', { 'Set-Cookie': [ck('pend', pid, 600), ck('ostate', '', 0)] });
+    }
+
+    // ---------- public ----------
+    if (req.method === 'GET' && p === '/api/public') {
+      return json(res, 200, { discordLogin: OAUTH_ON && !!settings.gate.roleId, role: publicRole() });
+    }
+    if (req.method === 'GET' && p === '/api/pending') {
+      const pd = ckz.pend ? pending.get(ckz.pend) : null;
+      if (!pd || pd.exp < Date.now()) return json(res, 404, { error: 'انتهت المهلة، سجل دخول من جديد' });
+      const m = members.find((x) => x.id === pd.id);
+      return json(res, 200, { username: pd.username, avatar: pd.avatar, isNew: !m || !m.passHash });
+    }
+    if (req.method === 'POST' && p === '/api/member/login') {
+      const pd = ckz.pend ? pending.get(ckz.pend) : null;
+      if (!pd || pd.exp < Date.now()) return json(res, 400, { error: 'انتهت المهلة، سجل دخول من جديد' });
+      const lb = bucket(req, 'mlogin', 15 * 60000);
+      if (lb.n >= 6 || tooManyGlobal()) return json(res, 429, { error: 'محاولات كثيرة، انتظر 15 دقيقة' });
+      const { password } = await readBody(req, 4000);
+      if (typeof password !== 'string' || password.length > 200) return json(res, 400, { error: 'كلمة السر غير صالحة' });
+      let m = members.find((x) => x.id === pd.id);
+      if (!m || !m.passHash) {
+        if (password.length < 8) return json(res, 400, { error: 'كلمة السر لازم تكون 8 خانات أو أكثر' });
+        if (!m) { m = { id: pd.id, createdAt: Date.now(), webhook: '' }; members.push(m); log(null, 'info', 'عضو جديد سجل في الموقع', { name: pd.username, owner: pd.id }); }
+        m.salt = crypto.randomBytes(16).toString('hex');
+        m.passHash = hashPass(password, m.salt);
+      } else if (!safeEqual(hashPass(password, m.salt), m.passHash)) {
+        lb.n++; failGlobal();
+        return json(res, 401, { error: 'كلمة السر غلط (باقي ' + Math.max(0, 6 - lb.n) + ' محاولات)' });
+      }
+      Object.assign(m, { username: pd.username, avatar: pd.avatar, oauth: pd.oauth, lastLogin: Date.now(), lastCheck: Date.now(), revoked: false });
+      pending.delete(ckz.pend);
+      lb.n = 0;
+      const sid = newSid();
+      sessions.set(sid, { kind: 'member', id: m.id, exp: Date.now() + SESSION_MS });
+      save();
+      return json(res, 200, { ok: true }, { 'Set-Cookie': [ck('sid', sid, SESSION_MS / 1000), ck('pend', '', 0)] });
+    }
+    if (req.method === 'POST' && p === '/api/login') {
+      const lb = bucket(req, 'alogin', 15 * 60000);
+      if (lb.n >= 5 || tooManyGlobal()) return json(res, 429, { error: 'محاولات كثيرة، انتظر 15 دقيقة' });
+      const { password } = await readBody(req, 4000);
+      if (typeof password !== 'string' || !password || password.length > 200 || !safeEqual(password, SITE_PASSWORD)) {
+        lb.n++; failGlobal();
+        await sleep(400 + Math.random() * 400);
+        return json(res, 401, { error: 'كلمة السر غلط (باقي ' + Math.max(0, 5 - lb.n) + ' محاولات)' });
+      }
+      lb.n = 0;
+      const sid = newSid();
+      sessions.set(sid, { kind: 'admin', id: 'admin', exp: Date.now() + SESSION_MS });
+      log(null, 'info', 'دخول الأدمن من IP ' + clientIp(req), { name: 'الأدمن', webhook: true });
+      return json(res, 200, { ok: true }, { 'Set-Cookie': ck('sid', sid, SESSION_MS / 1000) });
+    }
+
+    if (!p.startsWith('/api/')) { res.writeHead(404); return res.end(); }
+    if (!sess) return json(res, 401, { error: 'unauthorized' });
+
+    const isAdmin = sess.kind === 'admin';
+    const me = isAdmin ? null : members.find((x) => x.id === sess.id);
+    if (!isAdmin) {
+      if (!me || me.revoked) { sessions.delete(ckz.sid); return json(res, 401, { error: 'unauthorized' }); }
+      if (Date.now() - (me.lastCheck || 0) > 10 * 60000) {
+        const ok = await recheck(me);
+        if (!ok) return json(res, 401, { error: 'unauthorized' });
+      }
+    }
+    const visible = () => isAdmin ? accounts : accounts.filter((a) => a.owner === sess.id);
+    const canSee = (a) => a && (isAdmin || a.owner === sess.id);
+
     if (req.method === 'POST' && p === '/api/logout') {
-      sessions.delete(cookies(req).sid);
-      return json(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; Path=/; Max-Age=0' });
+      sessions.delete(ckz.sid);
+      return json(res, 200, { ok: true }, { 'Set-Cookie': ck('sid', '', 0) });
+    }
+
+    if (req.method === 'POST' && p === '/api/logout-all') {
+      for (const [sid, s] of sessions) if (s.id === sess.id) sessions.delete(sid);
+      return json(res, 200, { ok: true }, { 'Set-Cookie': ck('sid', '', 0) });
+    }
+    if (req.method === 'POST' && p === '/api/me/password') {
+      if (isAdmin) return json(res, 400, { error: 'كلمة سر الأدمن تتغير من متغير SITE_PASSWORD في الاستضافة' });
+      const cb = bucket(req, 'chpass', 15 * 60000);
+      if (cb.n >= 6) return json(res, 429, { error: 'محاولات كثيرة، انتظر 15 دقيقة' });
+      const b = await readBody(req, 4000);
+      if (typeof b.old !== 'string' || typeof b.new !== 'string' || b.new.length > 200) return json(res, 400, { error: 'بيانات غير صالحة' });
+      if (!safeEqual(hashPass(b.old, me.salt), me.passHash)) { cb.n++; return json(res, 401, { error: 'كلمة السر الحالية غلط' }); }
+      if (b.new.length < 8) return json(res, 400, { error: 'كلمة السر الجديدة لازم تكون 8 خانات أو أكثر' });
+      me.salt = crypto.randomBytes(16).toString('hex'); me.passHash = hashPass(b.new, me.salt);
+      for (const [sid, s] of sessions) if (s.id === me.id && sid !== ckz.sid) sessions.delete(sid);
+      save();
+      return json(res, 200, { ok: true });
+    }
+
+    if (req.method === 'GET' && p === '/api/me') {
+      return json(res, 200, isAdmin
+        ? { kind: 'admin', username: 'الأدمن', avatar: null, role: publicRole(), tz: TZ }
+        : { kind: 'member', username: me.username, avatar: me.avatar, role: publicRole(), limit: settings.maxPerMember, tz: TZ });
     }
 
     if (req.method === 'GET' && p === '/api/accounts') {
-      return json(res, 200, accounts.map((a) => a.view()));
+      return json(res, 200, { now: Date.now(), accounts: visible().map((a) => a.view(isAdmin)) });
     }
 
-    // add account(s): one token, or many separated by new lines
     if (req.method === 'POST' && p === '/api/accounts') {
       const b = await readBody(req);
       const tokens = String(b.tokens || '').split(/[\r\n]+/).map((t) => t.trim().replace(/^"|"$/g, '')).filter(Boolean);
       if (!tokens.length) return json(res, 400, { error: 'حط توكن واحد على الأقل' });
+      if (tokens.length > 25) return json(res, 400, { error: 'أقصى شي 25 توكن في المرة' });
+      if (tokens.some((t) => t.length > 200 || /[^\w.\-]/.test(t))) return json(res, 400, { error: 'فيه توكن شكله غلط' });
       const added = [], failed = [];
       for (const t of tokens) {
+        if (!isAdmin && accounts.filter((a) => a.owner === sess.id).length >= settings.maxPerMember) {
+          failed.push('وصلت الحد (' + settings.maxPerMember + ')'); break;
+        }
         if (accounts.some((a) => a.token === t)) { failed.push('مكرر'); continue; }
-        const me = await checkToken(t);
-        if (!me) { failed.push(t.slice(0, 6) + '...'); continue; }
-        if (accounts.some((a) => a.userId === me.id || a.username === me.username)) { failed.push(me.username + ' (موجود)'); continue; }
-        const acc = new Account({
-          token: t, username: me.username,
-          avatar: me.avatar ? `https://cdn.discordapp.com/avatars/${me.id}/${me.avatar}.png?size=64` : null,
-        });
-        acc.userId = me.id;
-        accounts.push(acc);
-        added.push(me.username);
+        const u = await checkToken(t);
+        if (!u) { failed.push(t.slice(0, 6) + '...'); continue; }
+        if (accounts.some((a) => a.userId === u.id)) { failed.push(u.username + ' (موجود)'); continue; }
+        accounts.push(new Account({ token: t, owner: sess.id, userId: u.id, username: u.username, avatar: avatarUrl(u.id, u.avatar) }));
+        added.push(u.username);
       }
+      if (added.length) log(null, 'info', 'أضاف حسابات: ' + added.join('، '), { name: isAdmin ? 'الأدمن' : me.username, owner: sess.id });
       save();
       return json(res, 200, { added, failed });
     }
 
-    // backup string for the ACCOUNTS env var
-    if (req.method === 'GET' && p === '/api/export') {
-      const s = Buffer.from(JSON.stringify(accounts.map((a) => a.toJSON()))).toString('base64');
-      return json(res, 200, { value: s });
+    // ---------- bulk ----------
+    if (req.method === 'POST' && p === '/api/bulk/join') {
+      const b = await readBody(req);
+      if (!isId(b.guildId) || !isId(b.channelId)) return json(res, 400, { error: 'اختر سيرفر وروم' });
+      const list = (Array.isArray(b.ids) ? b.ids : []).map((id) => accounts.find((a) => a.id === id)).filter(canSee);
+      if (!list.length) return json(res, 400, { error: 'اختر حساب واحد على الأقل' });
+      const joined = [], skipped = [];
+      for (const a of list) {
+        if (a.status === 'invalid token') { skipped.push(a.username); continue; }
+        try { const ids = await a.guildIds(); if (!ids.has(b.guildId)) { skipped.push(a.username); continue; } }
+        catch { skipped.push(a.username); continue; }
+        joined.push(a);
+      }
+      const target = { guildId: b.guildId, channelId: b.channelId, guildName: String(b.guildName || '').slice(0, 100), channelName: String(b.channelName || '').slice(0, 100) };
+      let delay = 0;
+      for (const a of joined) {
+        const needsConnect = !(a.ws && a.ws.readyState === 1 && a.status === 'connected');
+        if (a.running && a.target && a.target.channelId !== target.channelId) a.setInVoice(false);
+        a.target = { ...target };
+        setTimeout(() => a.start(), delay);
+        delay += needsConnect ? 6000 : 1200;
+      }
+      save();
+      return json(res, 200, { joined: joined.map((a) => a.username), skipped });
+    }
+    if (req.method === 'POST' && p === '/api/bulk/stop') {
+      const n = visible().filter((a) => a.running);
+      n.forEach((a) => a.stop());
+      return json(res, 200, { stopped: n.length });
     }
 
+    // ---------- events ----------
+    if (req.method === 'GET' && p === '/api/events') {
+      const list = isAdmin ? events : events.filter((e) => e.owner === sess.id);
+      return json(res, 200, list.slice(-200).reverse());
+    }
+
+    // ---------- webhook ----------
+    if (p === '/api/webhook') {
+      if (req.method === 'GET') return json(res, 200, { url: isAdmin ? settings.webhook : (me.webhook || '') });
+      if (req.method === 'POST') {
+        const { url: w } = await readBody(req);
+        const v = String(w || '').trim();
+        if (v && !WEBHOOK_RE.test(v)) return json(res, 400, { error: 'رابط الويب هوك غير صحيح' });
+        if (isAdmin) settings.webhook = v; else me.webhook = v;
+        save();
+        return json(res, 200, { ok: true });
+      }
+    }
+    if (req.method === 'POST' && p === '/api/webhook/test') {
+      const w = isAdmin ? settings.webhook : me.webhook;
+      if (!w) return json(res, 400, { error: 'احفظ رابط الويب هوك أول' });
+      webhook(w, { title: '🐉 DRACO', description: 'التنبيهات شغالة! بيوصلك هنا كل جديد عن حساباتك.', color: 0xe8b45a, timestamp: new Date().toISOString() });
+      return json(res, 200, { ok: true });
+    }
+
+    // ---------- admin ----------
+    if (p.startsWith('/api/admin/')) {
+      if (!isAdmin) return json(res, 403, { error: 'للأدمن بس' });
+
+      if (req.method === 'GET' && p === '/api/admin/settings') {
+        return json(res, 200, {
+          gate: { ...settings.gate, roleHex: roleHex(settings.gate.roleColor) }, maxPerMember: settings.maxPerMember,
+          oauth: OAUTH_ON, callback: baseUrl(req) + '/auth/callback', tz: TZ, weakPass: WEAK_ADMIN_PASS,
+          sessions: sessions.size,
+        });
+      }
+      if (req.method === 'POST' && p === '/api/admin/settings') {
+        const b = await readBody(req);
+        if (b.gate) {
+          const g = b.gate;
+          if ((g.guildId && !isId(g.guildId)) || (g.roleId && !isId(g.roleId))) return json(res, 400, { error: 'الأرقام غير صحيحة' });
+          settings.gate = {
+            guildId: g.guildId || '', guildName: String(g.guildName || '').slice(0, 100),
+            roleId: g.roleId || '', roleName: String(g.roleName || '').slice(0, 100), roleColor: Number(g.roleColor) || 0,
+          };
+          members.forEach((m) => { m.lastCheck = 0; });
+          log(null, 'role', settings.gate.roleId ? 'تم تحديد رتبة الدخول: ' + (settings.gate.roleName || settings.gate.roleId) : 'تم إلغاء رتبة الدخول', { name: 'الأدمن', webhook: false });
+        }
+        if (b.maxPerMember !== undefined) settings.maxPerMember = Math.max(0, Math.min(50, parseInt(b.maxPerMember, 10) || 0));
+        save();
+        return json(res, 200, { ok: true });
+      }
+      if (req.method === 'GET' && p === '/api/admin/roles') {
+        const a = accounts.find((x) => x.id === url.searchParams.get('account'));
+        const gid = url.searchParams.get('guild');
+        if (!a || !isId(gid)) return json(res, 400, { error: 'bad request' });
+        const roles = await a.api('/guilds/' + gid + '/roles');
+        return json(res, 200, roles
+          .filter((r) => r.id !== gid && !r.managed)
+          .sort((x, y) => y.position - x.position)
+          .map((r) => ({ id: r.id, name: r.name, color: r.color, hex: roleHex(r.color) })));
+      }
+      if (req.method === 'GET' && p === '/api/admin/members') {
+        return json(res, 200, members.map((m) => ({
+          id: m.id, username: m.username, avatar: m.avatar, lastLogin: m.lastLogin, revoked: !!m.revoked, hasPass: !!m.passHash,
+          accounts: accounts.filter((a) => a.owner === m.id).length,
+          live: accounts.filter((a) => a.owner === m.id && a.inVoice).length,
+        })));
+      }
+      const mm = p.match(/^\/api\/admin\/members\/(\d+)(\/reset)?$/);
+      if (mm) {
+        const m = members.find((x) => x.id === mm[1]);
+        if (!m) return json(res, 404, { error: 'العضو غير موجود' });
+        if (req.method === 'POST' && mm[2]) {
+          m.passHash = ''; m.salt = '';
+          for (const [sid, s] of sessions) if (s.id === m.id) sessions.delete(sid);
+          save(); return json(res, 200, { ok: true });
+        }
+        if (req.method === 'DELETE' && !mm[2]) {
+          for (const [sid, s] of sessions) if (s.id === m.id) sessions.delete(sid);
+          const own = accounts.filter((a) => a.owner === m.id);
+          own.forEach((a) => { a.stop(); setTimeout(() => a.closeSocket(), 1200); });
+          accounts = accounts.filter((a) => a.owner !== m.id);
+          members = members.filter((x) => x !== m);
+          log(null, 'info', 'تم حذف العضو وحساباته (' + own.length + ')', { name: m.username, webhook: false });
+          save(); return json(res, 200, { ok: true });
+        }
+      }
+      if (req.method === 'GET' && p === '/api/admin/export') {
+        accounts.forEach((a) => a.flushStats());
+        const s = snapshot(); s.events = [];
+        return json(res, 200, { value: Buffer.from(JSON.stringify(s)).toString('base64') });
+      }
+      return json(res, 404, { error: 'not found' });
+    }
+
+    // ---------- single account ----------
     const m = p.match(/^\/api\/accounts\/([a-f0-9]+)(\/[a-z]+)?$/);
     if (!m) return json(res, 404, { error: 'not found' });
-    const acc = find(m[1]);
-    if (!acc) return json(res, 404, { error: 'الحساب غير موجود' });
+    const acc = accounts.find((a) => a.id === m[1]);
+    if (!canSee(acc)) return json(res, 404, { error: 'الحساب غير موجود' });
     const action = m[2] || '';
 
     if (req.method === 'DELETE' && action === '') {
@@ -293,65 +874,80 @@ const server = http.createServer(async (req, res) => {
       save();
       return json(res, 200, { ok: true });
     }
-
     if (req.method === 'GET' && action === '/guilds') {
       const g = await acc.api('/users/@me/guilds');
+      acc.guildCache = { t: Date.now(), ids: new Set(g.map((x) => x.id)) };
       return json(res, 200, g.map((x) => ({
-        id: x.id, name: x.name,
-        icon: x.icon ? `https://cdn.discordapp.com/icons/${x.id}/${x.icon}.png?size=64` : null,
+        id: x.id, name: x.name, icon: x.icon ? 'https://cdn.discordapp.com/icons/' + x.id + '/' + x.icon + '.png?size=64' : null,
       })));
     }
-
     if (req.method === 'GET' && action === '/channels') {
       const gid = url.searchParams.get('guild');
       if (!isId(gid)) return json(res, 400, { error: 'bad guild' });
-      const ch = await acc.api(`/guilds/${gid}/channels`);
+      const ch = await acc.api('/guilds/' + gid + '/channels');
       const cats = Object.fromEntries(ch.filter((c) => c.type === 4).map((c) => [c.id, { name: c.name, pos: c.position }]));
+      const pos = (c) => (cats[c.parent_id] ? cats[c.parent_id].pos : -1);
       return json(res, 200, ch
         .filter((c) => c.type === 2 || c.type === 13)
-        .sort((a, b) => ((cats[a.parent_id]?.pos ?? -1) - (cats[b.parent_id]?.pos ?? -1)) || a.position - b.position)
-        .map((c) => ({ id: c.id, name: c.name, category: cats[c.parent_id]?.name || '', stage: c.type === 13 })));
+        .sort((a, b) => (pos(a) - pos(b)) || a.position - b.position)
+        .map((c) => ({ id: c.id, name: c.name, category: cats[c.parent_id] ? cats[c.parent_id].name : '', stage: c.type === 13 })));
     }
-
-    // update settings: autoRejoin / mute / deaf (applies live)
     if (req.method === 'POST' && action === '/settings') {
       const b = await readBody(req);
       if (typeof b.autoRejoin === 'boolean') acc.autoRejoin = b.autoRejoin;
-      let voiceChanged = false;
-      if (typeof b.mute === 'boolean' && b.mute !== acc.mute) { acc.mute = b.mute; voiceChanged = true; }
-      if (typeof b.deaf === 'boolean' && b.deaf !== acc.deaf) { acc.deaf = b.deaf; voiceChanged = true; }
-      if (voiceChanged && acc.running && acc.status === 'connected') acc.joinVoice();
+      let voice = false, pres = false;
+      if (typeof b.mute === 'boolean' && b.mute !== acc.mute) { acc.mute = b.mute; voice = true; }
+      if (typeof b.deaf === 'boolean' && b.deaf !== acc.deaf) { acc.deaf = b.deaf; voice = true; }
+      if (['online', 'idle', 'dnd', 'invisible'].includes(b.presence)) { acc.presence = b.presence; pres = true; }
+      if (typeof b.customText === 'string') { acc.customText = b.customText.slice(0, 128); pres = true; }
+      if (typeof b.customEmoji === 'string') { acc.customEmoji = [...b.customEmoji.trim()].slice(0, 2).join(''); pres = true; }
+      if (b.rejoinDelay && typeof b.rejoinDelay === 'object') acc.rejoinDelay = normDelay(b.rejoinDelay);
+      if (b.schedule && typeof b.schedule === 'object') {
+        const s = b.schedule;
+        if (s.on && (hm(s.start) === null || hm(s.end) === null || s.start === s.end)) return json(res, 400, { error: 'أوقات الجدولة غير صحيحة' });
+        acc.schedule = { on: !!s.on, start: hm(s.start) !== null ? s.start : '20:00', end: hm(s.end) !== null ? s.end : '04:00' };
+        acc._schedIn = undefined;
+      }
+      if (voice && acc.running && acc.status === 'connected') acc.joinVoice();
+      if (pres) acc.updatePresence();
       save();
-      return json(res, 200, acc.view());
+      return json(res, 200, acc.view(isAdmin));
     }
-
     if (req.method === 'POST' && action === '/join') {
       const b = await readBody(req);
       if (!isId(b.guildId) || !isId(b.channelId)) return json(res, 400, { error: 'اختر سيرفر وروم' });
+      if (acc.running && acc.target && acc.target.channelId !== b.channelId) acc.setInVoice(false);
       acc.target = {
         guildId: b.guildId, channelId: b.channelId,
         guildName: String(b.guildName || '').slice(0, 100), channelName: String(b.channelName || '').slice(0, 100),
       };
-      if (acc.status === 'left') acc.status = 'idle';
       acc.start();
-      save();
       return json(res, 200, { ok: true });
     }
-
     if (req.method === 'POST' && action === '/leave') {
-      acc.stop(); save();
+      acc.stop();
       return json(res, 200, { ok: true });
     }
-
     json(res, 404, { error: 'not found' });
   } catch (e) {
-    json(res, 500, { error: e.message });
+    const msg = /^Discord API error \d+$/.test(e.message) ? e.message : 'خطأ في السيرفر';
+    if (msg === 'خطأ في السيرفر') console.error(e);
+    if (!res.headersSent) json(res, 500, { error: msg });
   }
 });
+server.headersTimeout = 20000;
+server.requestTimeout = 30000;
 
 server.listen(PORT, () => {
-  console.log('Running on port ' + PORT);
+  console.log('DRACO running on port ' + PORT + (OAUTH_ON ? ' (Discord login ON)' : ' (Discord login OFF)'));
   load();
+});
+setInterval(() => { const n = Date.now(); for (const [k, v] of pending) if (v.exp < n) pending.delete(k); }, 60000);
+
+process.on('SIGTERM', () => {
+  accounts.forEach((a) => a.flushStats());
+  try { fs.writeFileSync(STATE_FILE, JSON.stringify(snapshot())); } catch {}
+  process.exit(0);
 });
 
 // =============== Page ===============
@@ -361,6 +957,7 @@ const PAGE = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#060303">
+<meta name="referrer" content="no-referrer">
 <title>DRACO</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M8 50Q50 8 92 50Q50 92 8 50Z' fill='%23f5b041'/%3E%3Cpath d='M50 22Q58 50 50 78Q42 50 50 22Z' fill='%23100'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -548,13 +1145,13 @@ const PAGE = `<!doctype html>
   .msg:empty{display:none}
 
   /* ================= MODAL ================= */
-  #modal{position:fixed;inset:0;z-index:30;display:grid;place-items:center;padding:16px;visibility:hidden}
-  #modal.open{visibility:visible}
-  #modal .bd{position:absolute;inset:0;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);opacity:0;transition:opacity .3s}
-  #modal.open .bd{opacity:1}
-  #modal .panel{width:100%;max-width:680px;max-height:calc(100vh - 32px);display:flex;flex-direction:column;
+  .modal{position:fixed;inset:0;z-index:30;display:grid;place-items:center;padding:16px;visibility:hidden}
+  .modal.open{visibility:visible}
+  .modal .bd{position:absolute;inset:0;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);opacity:0;transition:opacity .3s}
+  .modal.open .bd{opacity:1}
+  .modal .panel{width:100%;max-width:680px;max-height:calc(100vh - 32px);display:flex;flex-direction:column;
     transform:translateY(30px) scale(.96);opacity:0;transition:transform .4s cubic-bezier(.2,.9,.2,1), opacity .3s}
-  #modal.open .panel{transform:none;opacity:1}
+  .modal.open .panel{transform:none;opacity:1}
   .mhead{display:flex;align-items:center;gap:12px;margin-bottom:14px}
   .mhead .ring{width:42px;height:42px}
   .mhead b{font-size:16px}
@@ -615,12 +1212,131 @@ const PAGE = `<!doctype html>
     #splash .word{font-size:40px;letter-spacing:8px}
   }
   @media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;animation-iteration-count:1!important;transition:none!important}#embers{display:none}}
+  /* ================= v3 additions ================= */
+  .who .cs{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+  .ring .pdot{position:absolute;bottom:0;left:0;width:15px;height:15px;border-radius:50%;border:3px solid #0d0605;background:#6d5748}
+  .pdot.online{background:var(--ok)} .pdot.idle{background:var(--warn)} .pdot.dnd{background:var(--bad)} .pdot.invisible{background:#7d7d7d}
+  .owner{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--gold2);background:rgba(232,180,90,.08);border:1px solid var(--line);padding:1px 8px;border-radius:20px;margin-top:4px;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .owner img,.owner svg{width:12px;height:12px;border-radius:50%;flex:none}
+  .av svg{width:55%;height:55%}
+  .callout code{display:inline;padding:1px 6px;margin:0 2px}
+  .acard{display:flex;flex-direction:column}
+  .acard .in{flex:1}
+  .up{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:10px}
+  .up div{text-align:center;padding:7px 4px;border-radius:10px;background:rgba(0,0,0,.28);border:1px solid rgba(214,162,74,.1)}
+  .up b{display:block;font-family:'Cairo',sans-serif;font-weight:800;font-size:14px;color:var(--gold2);unicode-bidi:plaintext}
+  .up b.u1{direction:ltr;font-family:'Cinzel','Cairo',serif;letter-spacing:.5px}
+  .up span{font-size:11px;color:var(--dim)}
+  .acard.live .up div:first-child b{color:var(--ok);text-shadow:0 0 10px rgba(70,224,143,.45)}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+  .chip{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;padding:3px 9px;border-radius:20px;border:1px solid var(--line);color:var(--mut);background:rgba(0,0,0,.3)}
+  .chip svg{width:13px;height:13px}
+  .chip.gold{color:var(--gold2);border-color:rgba(232,180,90,.4)}
+  .gear{flex:0 0 auto!important}
+
+  /* role chip like discord */
+  .rolechip{display:inline-flex;align-items:center;gap:7px;padding:4px 11px 4px 12px;border-radius:8px;background:rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.08);font-weight:700;font-size:13px;color:#e8e8e8;max-width:100%}
+  .rolechip i{width:11px;height:11px;border-radius:50%;flex:none;box-shadow:0 0 8px currentColor}
+  .rolechip span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  /* user chip in header */
+  .uchip{display:flex;align-items:center;gap:8px;padding:5px 12px 5px 6px;border-radius:40px;border:1px solid var(--line);background:rgba(0,0,0,.35)}
+  .uchip .av{width:30px;height:30px;font-size:13px;border-width:1px}
+  .uchip b{font-size:13px;max-width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .uchip small{display:block;font-size:10px;color:var(--gold)}
+
+  /* tabs */
+  .tabs{display:flex;gap:6px;margin:0 0 16px;padding:5px;border-radius:14px;border:1px solid var(--line);background:rgba(0,0,0,.35);overflow-x:auto;scrollbar-width:none}
+  .tabs::-webkit-scrollbar{display:none}
+  .tab{flex:1;min-width:max-content;display:flex;align-items:center;justify-content:center;gap:7px;padding:9px 14px;border-radius:10px;border:0;background:none;color:var(--mut);font-family:inherit;font-weight:700;font-size:14px;cursor:pointer;transition:.2s;position:relative}
+  .tab svg{width:16px;height:16px}
+  .tab:hover{color:var(--txt)}
+  .tab.act{color:#2a1406;background:linear-gradient(180deg,var(--gold2),#c08431);box-shadow:0 4px 16px rgba(232,180,90,.25)}
+  .tab .badge{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--ember);color:#fff;font-size:11px;display:grid;place-items:center}
+  .view{animation:rise .45s cubic-bezier(.2,.9,.2,1) both}
+
+  /* rows (log, members) */
+  .rows{display:flex;flex-direction:column;gap:8px}
+  .row{display:flex;align-items:center;gap:12px;padding:11px 14px;border-radius:12px;border:1px solid var(--line);background:linear-gradient(160deg,rgba(24,10,8,.85),rgba(10,5,4,.9));animation:pop .3s both;animation-delay:calc(var(--i,0) * 15ms)}
+  .row .ic{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;flex:none;font-size:16px;background:rgba(0,0,0,.4);border:1px solid var(--line)}
+  .row .ic.join,.row .ic.rejoin{border-color:rgba(70,224,143,.4);box-shadow:inset 0 0 12px rgba(70,224,143,.15)}
+  .row .ic.kick,.row .ic.token{border-color:rgba(255,64,64,.4);box-shadow:inset 0 0 12px rgba(255,64,64,.15)}
+  .row .ic.moved{border-color:rgba(255,176,32,.4)}
+  .row .ic.sched{border-color:rgba(232,180,90,.45)}
+  .row .ic.role{border-color:rgba(238,90,36,.45)}
+  .row .tx{flex:1;min-width:0;font-size:13.5px;line-height:1.5}
+  .row .tx b{color:var(--gold2)}
+  .row .tm{font-size:12px;color:var(--dim);white-space:nowrap;direction:ltr}
+  .row .av{width:40px;height:40px;font-size:15px;border:2px solid var(--gold);flex:none}
+  .row .acts{display:flex;gap:6px}
+  .row .acts .btn{padding:7px 11px;font-size:12.5px}
+  .muted{color:var(--dim);font-size:12px}
+  .pill{display:inline-block;font-size:11px;padding:1px 8px;border-radius:20px;border:1px solid var(--line);margin-inline-start:6px;color:var(--mut)}
+  .pill.bad{color:#ff8080;border-color:rgba(255,64,64,.4)}
+  .pill.ok{color:var(--ok);border-color:rgba(70,224,143,.4)}
+
+  /* forms */
+  .field{margin-top:14px}
+  .field label.lb{display:block;font-size:13px;color:var(--mut);margin-bottom:6px;font-weight:600}
+  input[type=text],input[type=url],input[type=number],input[type=time],select{width:100%;padding:11px 13px;border-radius:12px;border:1px solid var(--line);background:rgba(0,0,0,.5);color:var(--txt);font-size:14px;font-family:inherit;outline:none;transition:.25s;color-scheme:dark}
+  input[type=text]:focus,input[type=url]:focus,input[type=number]:focus,input[type=time]:focus,select:focus{border-color:var(--gold);box-shadow:0 0 0 3px rgba(232,180,90,.14)}
+  .two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .emo{display:grid;grid-template-columns:70px 1fr;gap:10px}
+  .emo input:first-child{text-align:center;font-size:18px}
+  .seg{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+  .seg button{display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px 4px;border-radius:12px;border:1px solid var(--line);background:rgba(0,0,0,.35);color:var(--mut);font-family:inherit;font-size:12px;font-weight:700;cursor:pointer;transition:.2s}
+  .seg button i{width:12px;height:12px;border-radius:50%}
+  .seg button.act{color:var(--txt);border-color:var(--gold);background:rgba(232,180,90,.08);box-shadow:0 0 14px rgba(232,180,90,.12)}
+  .swrow{display:flex;align-items:center;gap:10px;cursor:pointer;font-weight:700;font-size:14px}
+  .hint{font-size:12px;color:var(--dim);margin-top:6px;line-height:1.7}
+  .hint code{display:inline;padding:1px 6px;font-size:11.5px}
+  .callout{padding:12px 14px;border-radius:12px;border:1px dashed rgba(255,176,32,.45);background:rgba(255,176,32,.06);font-size:13px;line-height:1.85;color:var(--txt)}
+  .callout.ok{border-color:rgba(70,224,143,.4);background:rgba(70,224,143,.05)}
+  .copyline{display:flex;gap:6px;margin-top:8px}
+  .copyline code{flex:1;margin:0}
+  details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:14px}
+  .rolegrid{display:flex;flex-wrap:wrap;gap:8px}
+  .rolegrid .rolechip{cursor:pointer;transition:.2s}
+  .rolegrid .rolechip:hover{border-color:var(--line2)}
+  .rolegrid .rolechip.sel{border-color:var(--gold);box-shadow:0 0 14px rgba(232,180,90,.25)}
+  .settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+  .settings-grid .wide{grid-column:1/-1}
+
+  /* checklist (bulk step 0) */
+  .chk{display:flex;align-items:center;gap:10px}
+  .chk .box{width:20px;height:20px;border-radius:6px;border:1.5px solid var(--line2);flex:none;display:grid;place-items:center;transition:.2s}
+  .item.sel .chk .box{background:linear-gradient(180deg,var(--gold2),#b9792a);border-color:var(--gold2)}
+  .item.sel .chk .box:after{content:"✓";color:#2a1406;font-size:13px;font-weight:900}
+  .selall{display:flex;justify-content:space-between;align-items:center;margin:10px 2px 0;font-size:13px;color:var(--mut)}
+  .selall button{background:none;border:0;color:var(--gold);font-family:inherit;font-weight:700;cursor:pointer}
+
+  /* login variants */
+  .dbtn{background:linear-gradient(180deg,#6d78ff,#4752c4)!important;border-color:rgba(190,195,255,.45)!important;box-shadow:0 8px 24px rgba(88,101,242,.35)!important;font-size:15px!important;padding:13px 16px!important}
+  .dbtn:hover{box-shadow:0 10px 30px rgba(88,101,242,.55)!important}
+  .needrole{margin-top:16px;display:flex;flex-direction:column;align-items:center;gap:8px;font-size:12px;color:var(--mut)}
+  .linkbtn{background:none;border:0;color:var(--mut);font-family:inherit;font-size:13px;cursor:pointer;margin-top:18px;text-decoration:underline;text-underline-offset:4px}
+  .linkbtn:hover{color:var(--gold)}
+  .meav{width:84px;height:84px;margin:0 auto 10px}
+  .meav .av{font-size:30px}
+  .denied .eye{filter:drop-shadow(0 0 22px rgba(255,40,40,.7)) hue-rotate(-25deg) saturate(1.4)}
+  .denied h3{margin:6px 0 4px;color:#ff7a6a}
+
+  @media (max-width:900px){.settings-grid{grid-template-columns:1fr}}
+  @media (max-width:560px){
+    .uchip{display:none}
+    .tab{padding:9px 10px;font-size:13px}
+    .row{flex-wrap:wrap}
+    .row .acts{width:100%}
+    .row .acts .btn{flex:1}
+    .seg{grid-template-columns:repeat(2,1fr)}
+  }
+  .dbtn{text-decoration:none!important}
+  #lpTag{letter-spacing:0;font-family:'Cairo',sans-serif;font-size:13px;color:var(--ok);direction:rtl}
 </style>
 </head>
 <body>
 <canvas id="embers"></canvas>
 <div id="flash"></div>
-
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
     <radialGradient id="iris" cx="50%" cy="50%" r="55%">
@@ -646,6 +1362,10 @@ const PAGE = `<!doctype html>
     <symbol id="i-pick" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 6l12 12M18 6 6 18"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 7v5l3 2"/></symbol>
   </defs>
 </svg>
 
@@ -657,17 +1377,49 @@ const PAGE = `<!doctype html>
   </div>
 </div>
 
+<!-- ================= LOGIN ================= -->
 <div id="login" class="hide">
   <div class="panel"><span class="crn a"></span><span class="crn b"></span>
-    <svg class="eye"><use href="#dragonEye"/></svg>
-    <div class="gtext">DRACO</div>
-    <div class="tag">CLAN · AFK COMMAND</div>
-    <div class="ptitle"><i></i>بوابة العرين</div>
-    <input id="pw" type="password" placeholder="كلمة السر" autocomplete="current-password">
-    <button id="loginBtn" class="btn w100 mt">ادخل العرين</button>
+    <!-- main gate -->
+    <div id="lgMain">
+      <svg class="eye"><use href="#dragonEye"/></svg>
+      <div class="gtext">DRACO</div>
+      <div class="tag">CLAN · AFK COMMAND</div>
+      <div id="lgDiscord" class="hide">
+        <a id="dBtn" href="/auth/discord" class="btn w100 dbtn">دخول بحساب ديسكورد</a>
+        <div class="needrole"><span>الدخول للي عندهم رتبة</span><span id="lgRole"></span></div>
+        <button class="linkbtn" id="toAdmin">دخول الأدمن</button>
+      </div>
+      <div id="lgAdmin">
+        <div class="ptitle"><i></i>دخول الأدمن</div>
+        <input id="pw" type="password" placeholder="كلمة سر الأدمن" autocomplete="current-password" maxlength="200">
+        <button id="loginBtn" class="btn w100 mt">ادخل العرين</button>
+        <button class="linkbtn hide" id="toDiscord">رجوع لدخول ديسكورد</button>
+      </div>
+    </div>
+    <!-- member password step -->
+    <div id="lgPass" class="hide">
+      <div class="ring meav"><div class="av" id="lpAv"></div></div>
+      <div style="font-size:18px;font-weight:800" id="lpName"></div>
+      <div class="tag" id="lpTag" style="margin:4px 0 18px"></div>
+      <div class="ptitle" id="lpTitle"><i></i></div>
+      <input id="lpPw" type="password" placeholder="كلمة السر" maxlength="200">
+      <input id="lpPw2" type="password" placeholder="اكتبها مرة ثانية" class="mt hide" maxlength="200">
+      <div class="hint" id="lpHint"></div>
+      <button id="lpBtn" class="btn w100 mt">دخول</button>
+    </div>
+    <!-- denied -->
+    <div id="lgDenied" class="hide denied">
+      <svg class="eye"><use href="#dragonEye"/></svg>
+      <h3>ممنوع الدخول</h3>
+      <div class="note" id="dnText"></div>
+      <div class="needrole"><span id="dnRole"></span></div>
+      <a href="/" class="btn ghost w100 mt" style="text-decoration:none">رجوع</a>
+    </div>
   </div>
 </div>
 
+<!-- ================= APP ================= -->
 <div id="app" class="hide">
   <header class="top">
     <div class="brand">
@@ -678,56 +1430,202 @@ const PAGE = `<!doctype html>
       <div class="stat"><b id="sAcc">0</b><span>الحسابات</span></div>
       <div class="stat live"><b id="sLive">0</b><span>في الرومات</span></div>
       <div class="stat"><b id="sRun">0</b><span>شغالة</span></div>
+      <div class="stat"><b id="sDay">0</b><span>ساعات اليوم</span></div>
     </div>
     <div class="tools">
+      <div class="uchip"><div class="av" id="uAv"></div><div><b id="uName"></b><small id="uKind"></small></div></div>
       <button id="sndBtn" class="btn ghost icon" title="الصوت"><svg><use href="#i-vol"/></svg></button>
       <button id="logout" class="btn ghost icon" title="خروج"><svg><use href="#i-out"/></svg></button>
     </div>
   </header>
 
-  <div class="layout">
-    <aside>
-      <div class="panel"><span class="crn a"></span><span class="crn b"></span>
-        <div class="ptitle"><i></i>استدعاء حسابات</div>
-        <textarea id="tk" placeholder="حط توكن، أو أكثر من توكن كل واحد في سطر"></textarea>
-        <button id="addBtn" class="btn w100 mt"><svg><use href="#i-plus"/></svg>إضافة</button>
+  <nav class="tabs" id="tabs">
+    <button class="tab act" data-v="acc"><svg><use href="#i-pick"/></svg>المحاربون</button>
+    <button class="tab" data-v="log"><svg><use href="#i-list"/></svg>السجل</button>
+    <button class="tab adm" data-v="mem"><svg><use href="#i-users"/></svg>الأعضاء</button>
+    <button class="tab" data-v="set"><svg><use href="#i-gear"/></svg>الإعدادات</button>
+  </nav>
+
+  <!-- ===== accounts view ===== -->
+  <div class="view" id="v-acc">
+    <div class="layout">
+      <aside>
+        <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+          <div class="ptitle"><i></i>استدعاء حسابات<small id="limitTxt"></small></div>
+          <textarea id="tk" placeholder="حط توكن، أو أكثر من توكن كل واحد في سطر" maxlength="6000"></textarea>
+          <button id="addBtn" class="btn w100 mt"><svg><use href="#i-plus"/></svg>إضافة</button>
+        </div>
+        <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+          <div class="ptitle"><i></i>أوامر جماعية</div>
+          <button id="bulkBtn" class="btn gold w100"><svg><use href="#i-users"/></svg>الكل لروم واحد</button>
+          <button id="stopAll" class="btn danger w100 mt"><svg><use href="#i-stop"/></svg>إيقاف الكل</button>
+        </div>
+      </aside>
+      <section>
+        <div class="sechead">المحاربون</div>
+        <div id="list"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ===== log view ===== -->
+  <div class="view hide" id="v-log">
+    <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+      <div class="ptitle"><i></i>سجل الأحداث<small>آخر 200 حدث</small></div>
+      <div class="rows" id="logRows"></div>
+    </div>
+  </div>
+
+  <!-- ===== members view (admin) ===== -->
+  <div class="view hide" id="v-mem">
+    <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+      <div class="ptitle"><i></i>أعضاء الكلان<small id="memCount"></small></div>
+      <div class="rows" id="memRows"></div>
+    </div>
+  </div>
+
+  <!-- ===== settings view ===== -->
+  <div class="view hide" id="v-set">
+    <div class="settings-grid">
+      <div class="panel adm wide" id="gatePanel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>بوابة الرتبة</div>
+        <div id="oauthState"></div>
+        <div class="field">
+          <label class="lb">الرتبة المطلوبة للدخول حالياً</label>
+          <div id="curRole"></div>
+        </div>
+        <div class="field">
+          <label class="lb">اختيار الرتبة: اختر حساب من حساباتك داخل سيرفر الكلان</label>
+          <div class="two"><select id="gAcc"></select><select id="gGuild" disabled><option>السيرفر</option></select></div>
+        </div>
+        <div class="field hide" id="gRolesWrap">
+          <label class="lb">اضغط على الرتبة</label>
+          <div class="rolegrid" id="gRoles"></div>
+        </div>
+        <details>
+          <summary>إدخال يدوي بالأرقام (ID)</summary>
+          <div class="two mt"><input type="text" id="gGid" placeholder="Server ID" inputmode="numeric"><input type="text" id="gRid" placeholder="Role ID" inputmode="numeric"></div>
+          <button class="btn ghost mt" id="gManual">حفظ</button>
+        </details>
+        <div style="display:flex;gap:8px" class="mt">
+          <button class="btn danger" id="gClear">إلغاء الرتبة (قفل دخول الأعضاء)</button>
+        </div>
+        <div class="field">
+          <label class="lb">أقصى عدد حسابات لكل عضو</label>
+          <div style="display:flex;gap:8px"><input type="number" id="maxPer" min="0" max="50" style="max-width:120px"><button class="btn ghost" id="maxSave">حفظ</button></div>
+        </div>
       </div>
+
       <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>تنبيهات ديسكورد</div>
+        <div class="note" id="whNote">حط رابط Webhook من روم في سيرفرك، ويوصلك تنبيه لما حساب يدخل أو ينطرد أو يخرب توكنه.</div>
+        <input type="url" id="whUrl" class="mt" placeholder="https://discord.com/api/webhooks/..." maxlength="300">
+        <div style="display:flex;gap:8px" class="mt">
+          <button class="btn" id="whSave" style="flex:1">حفظ</button>
+          <button class="btn ghost" id="whTest">تجربة</button>
+        </div>
+        <div class="hint">طريقة الحصول عليه: إعدادات الروم ← Integrations ← Webhooks ← New Webhook ← Copy Webhook URL</div>
+      </div>
+
+      <div class="panel" id="secPanel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>الأمان</div>
+        <div id="weakWarn"></div>
+        <div id="chPass" class="hide">
+          <input type="password" id="cpOld" placeholder="كلمة السر الحالية" maxlength="200">
+          <input type="password" id="cpNew" class="mt" placeholder="كلمة السر الجديدة (8 خانات أو أكثر)" maxlength="200">
+          <button class="btn w100 mt" id="cpBtn">تغيير كلمة السر</button>
+        </div>
+        <button class="btn ghost w100 mt" id="logoutAll">تسجيل خروج من كل الأجهزة</button>
+      </div>
+
+      <div class="panel adm"><span class="crn a"></span><span class="crn b"></span>
         <div class="ptitle"><i></i>نسخة احتياطية</div>
-        <div class="note">إذا الاستضافة مسحت البيانات بعد ريستارت، انسخ هذا النص وحطه في متغير <b>ACCOUNTS</b>. فيه التوكنات، فلا تعطيه لأحد.</div>
+        <div class="note">انسخ هذا النص وحطه في متغير <b>BACKUP</b> في Railway. لو انمسحت البيانات يرجع كل شي: الحسابات والأعضاء والإعدادات. فيه التوكنات، فلا تعطيه لأحد.</div>
         <div style="display:flex;gap:8px" class="mt">
           <button id="expBtn" class="btn ghost" style="flex:1">إظهار النص</button>
           <button id="cpyBtn" class="btn ghost hide">نسخ</button>
         </div>
         <code id="expOut" class="hide mt"></code>
       </div>
-    </aside>
-
-    <section>
-      <div class="sechead">المحاربون</div>
-      <div id="list"></div>
-    </section>
+    </div>
   </div>
   <footer>⟡ DRACO CLAN ⟡</footer>
 </div>
 
-<div id="modal">
+<!-- ================= ROOM PICKER (single + bulk) ================= -->
+<div class="modal" id="modal">
   <div class="bd"></div>
   <div class="panel"><span class="crn a"></span><span class="crn b"></span>
     <div class="mhead">
-      <div class="ring"><div class="av" id="mAv"></div></div>
-      <div><b id="mName"></b><small>اختر السيرفر ثم الروم</small></div>
+      <div class="ring" id="mRing"><div class="av" id="mAv"></div></div>
+      <div><b id="mName"></b><small id="mSub">اختر السيرفر ثم الروم</small></div>
       <button class="btn ghost icon x" id="mClose"><svg><use href="#i-x"/></svg></button>
     </div>
     <div class="steps">
-      <div class="step act" id="st1"><em>1</em><span id="st1t">السيرفر</span></div>
-      <div class="step dis" id="st2"><em>2</em><span id="st2t">الروم</span></div>
+      <div class="step hide" id="st0"><em>1</em><span id="st0t">الحسابات</span></div>
+      <div class="step act" id="st1"><em id="st1n">1</em><span id="st1t">السيرفر</span></div>
+      <div class="step dis" id="st2"><em id="st2n">2</em><span id="st2t">الروم</span></div>
     </div>
-    <input type="search" id="mSearch" placeholder="ابحث...">
+    <input type="search" id="mSearch" placeholder="ابحث..." maxlength="60">
+    <div class="selall hide" id="selAll"><span id="selCount"></span><button id="selToggle">تحديد الكل</button></div>
     <div class="mbody"><div class="grid" id="mGrid"></div></div>
     <div class="mfoot">
-      <button class="btn" id="mJoin" disabled><svg><use href="#i-play"/></svg>ادخل الروم</button>
+      <button class="btn" id="mJoin" disabled><svg><use href="#i-play"/></svg><span id="mJoinT">ادخل الروم</span></button>
       <button class="btn ghost" id="mCancel">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= ACCOUNT SETTINGS ================= -->
+<div class="modal" id="amodal">
+  <div class="bd"></div>
+  <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+    <div class="mhead">
+      <div class="ring"><div class="av" id="aAv"></div></div>
+      <div><b id="aName"></b><small>إعدادات الحساب</small></div>
+      <button class="btn ghost icon x" id="aClose"><svg><use href="#i-x"/></svg></button>
+    </div>
+    <div class="mbody">
+      <div class="ptitle"><i></i>الرجوع التلقائي</div>
+      <label class="swrow"><span class="switch"><input type="checkbox" id="aAuto"><i></i></span>يرجع للروم إذا انطرد أو انسحب</label>
+      <div class="field" id="aDelayWrap">
+        <label class="lb">يرجع بعد</label>
+        <div class="two"><input type="number" id="aDv" min="1" max="99999"><select id="aDu"><option value="s">ثواني</option><option value="m">دقائق</option><option value="h">ساعات</option><option value="d">أيام</option></select></div>
+        <div class="chips" id="aPresets">
+          <button class="chip" data-v="5" data-u="s">5 ثواني</button>
+          <button class="chip" data-v="1" data-u="m">دقيقة</button>
+          <button class="chip" data-v="10" data-u="m">10 دقائق</button>
+          <button class="chip" data-v="1" data-u="h">ساعة</button>
+          <button class="chip" data-v="1" data-u="d">يوم</button>
+          <button class="chip" data-v="7" data-u="d">أسبوع</button>
+          <button class="chip" data-v="30" data-u="d">شهر</button>
+        </div>
+        <div class="hint">أقل شي 5 ثواني وأكثر شي 62 يوم. إذا كانت المدة أكثر من دقيقتين يفصل الحساب أثناء الانتظار، عشان يوفر من رصيد الاستضافة.</div>
+      </div>
+
+      <div class="ptitle" style="margin-top:22px"><i></i>الحالة</div>
+      <div class="seg" id="aPres">
+        <button data-p="online"><i style="background:var(--ok)"></i>أونلاين</button>
+        <button data-p="idle"><i style="background:var(--warn)"></i>خامل</button>
+        <button data-p="dnd"><i style="background:var(--bad)"></i>مشغول</button>
+        <button data-p="invisible"><i style="background:#7d7d7d"></i>مخفي</button>
+      </div>
+      <div class="field">
+        <label class="lb">الحالة المخصصة (Custom Status)</label>
+        <div class="emo"><input type="text" id="aEmoji" placeholder="🐉" maxlength="8"><input type="text" id="aText" placeholder="مثلاً: DRACO 🐉" maxlength="128"></div>
+      </div>
+
+      <div class="ptitle" style="margin-top:22px"><i></i>الجدولة</div>
+      <label class="swrow"><span class="switch"><input type="checkbox" id="aSch"><i></i></span>يدخل ويطلع من نفسه بأوقات محددة</label>
+      <div class="two field" id="aSchWrap">
+        <div><label class="lb">يدخل الساعة</label><input type="time" id="aStart"></div>
+        <div><label class="lb">يطلع الساعة</label><input type="time" id="aEnd"></div>
+      </div>
+      <div class="hint" id="aTz"></div>
+    </div>
+    <div class="mfoot">
+      <button class="btn" id="aSave">حفظ</button>
+      <button class="btn ghost" id="aCancel">إلغاء</button>
     </div>
   </div>
 </div>
@@ -857,69 +1755,201 @@ const SFX = (function(){
   return api;
 })();
 
+
 /* ================= HELPERS ================= */
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ico = (n) => '<svg><use href="#i-' + n + '"/></svg>';
-const avHtml = (a) => a.avatar ? '<img src="' + esc(a.avatar) + '" alt="">' : esc((a.username || '?')[0].toUpperCase());
+const safeImg = (u) => /^https:\\/\\/cdn\\.discordapp\\.com\\//.test(u || '') ? u : '';
+const avHtml = (a) => safeImg(a && a.avatar) ? '<img src="' + esc(a.avatar) + '" alt="">' : esc(((a && a.username) || '?')[0].toUpperCase());
+const roleChip = (r) => r ? '<span class="rolechip"><i style="background:' + esc(r.color) + ';color:' + esc(r.color) + '"></i><span>' + esc(r.name) + '</span></span>' : '<span class="muted">ما فيه رتبة محددة</span>';
+const pad = (n) => String(n).padStart(2, '0');
+function clock(ms){ const s = Math.floor(ms/1000); return pad(Math.floor(s/3600)) + ':' + pad(Math.floor(s/60)%60) + ':' + pad(s%60); }
+function dur(ms){
+  const m = Math.floor(ms/60000); if (m < 1) return '0د';
+  const d = Math.floor(m/1440), h = Math.floor(m/60)%24, mm = m%60;
+  if (d) return d + 'ي ' + h + 'س';
+  if (h) return h + 'س ' + mm + 'د';
+  return mm + 'د';
+}
+function countdown(ms){
+  if (ms <= 0) return 'الحين';
+  const s = Math.ceil(ms/1000), d = Math.floor(s/86400);
+  if (d) return d + 'ي ' + pad(Math.floor(s/3600)%24) + ':' + pad(Math.floor(s/60)%60);
+  return clock(ms);
+}
+function when(t){
+  const d = new Date(t), n = new Date();
+  const time = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  return d.toDateString() === n.toDateString() ? time : (d.getDate() + '/' + (d.getMonth()+1) + ' ' + time);
+}
 
 function toast(text, kind){
   const t = document.createElement('div'); t.className = 'toast ' + (kind || '');
   t.innerHTML = '<i></i><span>' + esc(text) + '</span>';
   $('toasts').appendChild(t);
-  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 400); }, 3400);
+  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 400); }, 3600);
 }
 
 async function call(path, body, method){
-  const opt = body !== undefined ? {method: method || 'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)} : (method ? {method} : {});
+  const m = method || (body !== undefined ? 'POST' : 'GET');
+  const opt = { method: m, credentials: 'same-origin', headers: {} };
+  if (m !== 'GET') { opt.headers['Content-Type'] = 'application/json'; opt.headers['X-Draco'] = '1'; opt.body = JSON.stringify(body || {}); }
   const r = await fetch(path, opt);
   const d = await r.json().catch(() => ({}));
-  if (r.status === 401 && path !== '/api/login') { showLogin(); throw new Error(''); }
+  if (r.status === 401 && path !== '/api/login' && path !== '/api/member/login' && path !== '/api/me/password') { if (authed) { toast('انتهت الجلسة، سجل دخول من جديد', 'bad'); } showLogin(); throw new Error(''); }
   if (!r.ok) throw new Error(d.error || 'خطأ');
   return d;
 }
 
-// sound on hover / click for interactive things
-document.addEventListener('pointerover', (e) => { if (e.target.closest && e.target.closest('.btn,.item,.tg,.step,.del')) SFX.hover(); });
+document.addEventListener('pointerover', (e) => { if (e.target.closest && e.target.closest('.btn,.item,.tg,.step,.del,.tab,.chip,.seg button,.rolechip')) SFX.hover(); });
 document.addEventListener('pointerdown', () => SFX.unlock(), { once: true });
 
-/* ================= VIEWS ================= */
-let authed = false;
-function showLogin(){
-  authed = false;
-  $('app').classList.add('hide'); $('login').classList.remove('hide');
-  setTimeout(() => $('pw').focus(), 50);
+/* ================= STATE ================= */
+let authed = false, ME = null, accs = [], fetchedAt = 0, serverOff = 0, view = 'acc';
+const prev = {};
+
+/* ================= LOGIN ================= */
+function lgShow(which){
+  ['lgMain','lgPass','lgDenied'].forEach(id => $(id).classList.toggle('hide', id !== which));
 }
+async function showLogin(){
+  authed = false; ME = null;
+  $('app').classList.add('hide'); $('login').classList.remove('hide');
+  lgShow('lgMain');
+  let pub = { discordLogin: false };
+  try { pub = await call('/api/public'); } catch {}
+  if (pub.discordLogin) {
+    $('lgDiscord').classList.remove('hide'); $('lgAdmin').classList.add('hide'); $('toDiscord').classList.remove('hide');
+    $('lgRole').innerHTML = roleChip(pub.role);
+  } else {
+    $('lgDiscord').classList.add('hide'); $('lgAdmin').classList.remove('hide'); $('toDiscord').classList.add('hide');
+    setTimeout(() => $('pw').focus(), 60);
+  }
+  return pub;
+}
+$('toAdmin').onclick = () => { SFX.click(); $('lgDiscord').classList.add('hide'); $('lgAdmin').classList.remove('hide'); $('pw').focus(); };
+$('toDiscord').onclick = () => { SFX.click(); $('lgDiscord').classList.remove('hide'); $('lgAdmin').classList.add('hide'); };
+$('dBtn').onclick = () => SFX.open();
+
+function loginFx(){
+  SFX.roar();
+  $('flash').classList.remove('go'); void $('flash').offsetWidth; $('flash').classList.add('go');
+  emberBurst(innerWidth/2, innerHeight/2, 120);
+  setTimeout(() => { boot(true); SFX.ambient(); }, 450);
+}
+function shake(){ const p = document.querySelector('#login .panel'); p.classList.remove('shake'); void p.offsetWidth; p.classList.add('shake'); }
+
+$('loginBtn').onclick = async () => {
+  SFX.unlock(); const btn = $('loginBtn'); btn.disabled = true;
+  try { await call('/api/login', { password: $('pw').value }); $('pw').value = ''; loginFx(); }
+  catch (e) { SFX.error(); shake(); if (e.message) toast(e.message, 'bad'); }
+  btn.disabled = false;
+};
+$('pw').onkeydown = (e) => { if (e.key === 'Enter') $('loginBtn').click(); };
+
+let pendNew = false;
+async function showPassStep(){
+  $('app').classList.add('hide'); $('login').classList.remove('hide'); lgShow('lgPass');
+  try {
+    const p = await call('/api/pending');
+    pendNew = p.isNew;
+    $('lpAv').innerHTML = avHtml(p); $('lpName').textContent = p.username;
+    $('lpTag').textContent = 'تم التحقق من الرتبة ✓';
+    $('lpTitle').innerHTML = '<i></i>' + (p.isNew ? 'سوّ كلمة سر خاصة فيك' : 'اكتب كلمة السر حقتك');
+    $('lpPw2').classList.toggle('hide', !p.isNew);
+    $('lpHint').textContent = p.isNew ? '8 خانات أو أكثر. هذي كلمة السر حقتك أنت بس، وبتستخدمها كل مرة تدخل.' : '';
+    $('lpBtn').textContent = p.isNew ? 'حفظ ودخول' : 'دخول';
+    setTimeout(() => $('lpPw').focus(), 60);
+  } catch (e) { toast(e.message || 'انتهت المهلة', 'bad'); history.replaceState(null, '', '/'); showLogin(); }
+}
+$('lpBtn').onclick = async () => {
+  SFX.unlock();
+  const pw = $('lpPw').value;
+  if (pendNew) {
+    if (pw.length < 8) { SFX.error(); shake(); return toast('كلمة السر لازم تكون 8 خانات أو أكثر', 'bad'); }
+    if (pw !== $('lpPw2').value) { SFX.error(); shake(); return toast('الكلمتين مو نفس الشي', 'bad'); }
+  }
+  $('lpBtn').disabled = true;
+  try { await call('/api/member/login', { password: pw }); $('lpPw').value = ''; $('lpPw2').value = ''; history.replaceState(null, '', '/'); loginFx(); }
+  catch (e) { SFX.error(); shake(); if (e.message) toast(e.message, 'bad'); }
+  $('lpBtn').disabled = false;
+};
+$('lpPw').onkeydown = $('lpPw2').onkeydown = (e) => { if (e.key === 'Enter') $('lpBtn').click(); };
+
+async function showDenied(kind){
+  $('app').classList.add('hide'); $('login').classList.remove('hide'); lgShow('lgDenied');
+  SFX.error();
+  let pub = {}; try { pub = await call('/api/public'); } catch {}
+  $('dnText').textContent = kind === 'err'
+    ? 'ما قدرنا نتحقق من رتبتك الحين، جرب بعد شوي.'
+    : 'حسابك ما عنده الرتبة المطلوبة، أو إنك مو داخل سيرفر الكلان.';
+  $('dnRole').innerHTML = pub.role ? 'الرتبة المطلوبة: ' + roleChip(pub.role) : '';
+  history.replaceState(null, '', '/');
+}
+
+/* ================= APP SHELL ================= */
 function showApp(){
   authed = true;
   $('login').classList.add('hide'); $('app').classList.remove('hide');
+  const adm = ME.kind === 'admin';
+  document.querySelectorAll('.adm').forEach(el => el.classList.toggle('hide', !adm));
+  $('uAv').innerHTML = avHtml(ME); $('uName').textContent = ME.username;
+  $('uKind').innerHTML = adm ? 'أدمن' : (ME.role ? esc(ME.role.name) : 'عضو');
+  $('limitTxt').textContent = adm ? '' : '';
+  $('chPass').classList.toggle('hide', adm);
   updSndBtn();
 }
 function updSndBtn(){ $('sndBtn').innerHTML = ico(SFX.muted ? 'mute' : 'vol'); }
 
-/* ================= ACCOUNTS ================= */
-let accs = [];
-const prev = {};
+$('tabs').onclick = (e) => {
+  const b = e.target.closest('.tab'); if (!b) return;
+  SFX.click(); setView(b.dataset.v);
+};
+function setView(v){
+  view = v;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('act', t.dataset.v === v));
+  ['acc','log','mem','set'].forEach(x => $('v-' + x).classList.toggle('hide', x !== v));
+  const el = $('v-' + v); el.classList.remove('view'); void el.offsetWidth; el.classList.add('view');
+  if (v === 'log') loadLog();
+  if (v === 'mem') loadMembers();
+  if (v === 'set') loadSettings();
+}
 
+/* ================= ACCOUNTS ================= */
 const ST = {
   connecting:['جاري الاتصال...','mid'], reconnecting:['يعيد الاتصال...','mid'], idle:['متوقف',''],
   left:['انطرد (الرجوع التلقائي مقفل)','err'], 'invalid token':['التوكن غير صالح','err'],
 };
 function statusOf(a){
+  if (a.running && a.rejoinAt) return ['يرجع بعد ' + countdown(a.rejoinAt - (Date.now() + serverOff)), 'mid'];
   if (a.status === 'connected' && a.running) return a.inVoice ? ['في الروم','on'] : ['يدخل الروم...','mid'];
   if (a.status === 'connected') return ['متصل','on'];
   return ST[a.status] || [a.status, ''];
 }
+const UNIT_FORMS = { s: ['ثانية','ثانيتين','ثواني'], m: ['دقيقة','دقيقتين','دقائق'], h: ['ساعة','ساعتين','ساعات'], d: ['يوم','يومين','أيام'] };
+function fmtDelay(d){ const f = UNIT_FORMS[d.u] || UNIT_FORMS.s; if (d.v === 1) return f[0]; if (d.v === 2) return f[1]; return d.v + ' ' + (d.v <= 10 ? f[2] : f[0]); }
+
+async function refresh(){
+  try {
+    const r = await call('/api/accounts');
+    accs = r.accounts; fetchedAt = Date.now(); serverOff = r.now - fetchedAt;
+    render(); return true;
+  } catch { return false; }
+}
+
+function liveMs(a){ return a.stats.since ? Math.max(0, Date.now() + serverOff - a.stats.since) : 0; }
 
 function render(){
   const list = $('list');
   $('sAcc').textContent = accs.length;
   $('sLive').textContent = accs.filter(a => a.inVoice).length;
   $('sRun').textContent = accs.filter(a => a.running).length;
+  if (ME && ME.kind === 'member') $('limitTxt').textContent = accs.length + ' / ' + ME.limit;
 
   if (!accs.length) {
     list.innerHTML = '<div class="panel empty"><svg class="eye"><use href="#dragonEye"/></svg>العرين فاضي. استدعِ أول حساب من خانة الإضافة.</div>';
-    return;
+    tick(); return;
   }
   const emp = list.querySelector('.empty'); if (emp) emp.remove();
   const ids = new Set(accs.map(a => a.id));
@@ -928,15 +1958,16 @@ function render(){
     let el = list.querySelector('[data-id="' + a.id + '"]');
     if (!el) { el = buildCard(a); el.style.setProperty('--i', i); list.appendChild(el); }
     updateCard(el, a);
-    // events -> sound + toast
     const p = prev[a.id];
     if (p) {
       if (!p.inVoice && a.inVoice) { SFX.success(); toast(a.username + ' دخل الروم', 'ok'); }
       if (p.status !== 'left' && a.status === 'left') { SFX.error(); toast(a.username + ' انطرد من الروم', 'bad'); }
+      if (p.inVoice && !a.inVoice && a.running && a.rejoinAt) { SFX.error(); toast(a.username + ' طلع من الروم، بيرجع بعد ' + fmtDelay(a.rejoinDelay), 'bad'); }
       if (p.status !== 'invalid token' && a.status === 'invalid token') { SFX.error(); toast('توكن ' + a.username + ' صار غير صالح', 'bad'); }
     }
     prev[a.id] = { inVoice: a.inVoice, status: a.status };
   });
+  tick();
 }
 
 function buildCard(a){
@@ -945,11 +1976,13 @@ function buildCard(a){
   el.innerHTML =
     '<div class="in">' +
       '<div class="head">' +
-        '<div class="ring"><div class="av">' + avHtml(a) + '</div></div>' +
-        '<div class="who"><b>' + esc(a.username) + '</b><div class="status"><span class="dot"></span><span class="st"></span></div></div>' +
+        '<div class="ring"><div class="av">' + avHtml(a) + '</div><span class="pdot"></span></div>' +
+        '<div class="who"><b>' + esc(a.username) + '</b><div class="status"><span class="dot"></span><span class="st"></span></div><div class="cs"></div><div class="ownerw"></div></div>' +
         '<button class="del" title="حذف">' + ico('trash') + '</button>' +
       '</div>' +
       '<div class="room">' + ico('spk') + '<div class="txt"><div class="rn"></div><div class="gn"></div></div><div class="eq"><i></i><i></i><i></i></div></div>' +
+      '<div class="up"><div><b class="u1">--:--:--</b><span>الحين</span></div><div><b class="u2">0د</b><span>اليوم</span></div><div><b class="u3">0د</b><span>المجموع</span></div></div>' +
+      '<div class="chips"></div>' +
       '<div class="toggles">' +
         '<label class="tg" data-k="autoRejoin"><span class="switch"><input type="checkbox"><i></i></span>رجوع تلقائي</label>' +
         '<label class="tg" data-k="mute"><span class="switch"><input type="checkbox"><i></i></span>ميوت</label>' +
@@ -959,8 +1992,8 @@ function buildCard(a){
         '<button class="btn ghost pick">' + ico('pick') + 'اختيار روم</button>' +
         '<button class="btn gold go hide">' + ico('play') + 'تشغيل</button>' +
         '<button class="btn danger stop hide">' + ico('stop') + 'إيقاف</button>' +
+        '<button class="btn ghost icon gear" title="إعدادات الحساب">' + ico('gear') + '</button>' +
       '</div>' +
-      '<div class="msg"></div>' +
     '</div>';
   const q = (s) => el.querySelector(s);
   const cur = () => accs.find(x => x.id === a.id) || a;
@@ -970,14 +2003,15 @@ function buildCard(a){
     inp.onchange = async () => {
       SFX.toggleSw(inp.checked); tg.classList.toggle('on', inp.checked);
       try { await call('/api/accounts/' + a.id + '/settings', { [tg.dataset.k]: inp.checked }); refresh(); }
-      catch (e) { if (e.message) toast(e.message, 'bad'); }
+      catch (e) { if (e.message) toast(e.message, 'bad'); refresh(); }
     };
   });
-  q('.pick').onclick = () => { SFX.open(); openPicker(cur()); };
+  q('.pick').onclick = () => { SFX.open(); openPicker([cur()], false); };
+  q('.gear').onclick = () => { SFX.open(); openAcc(cur()); };
   q('.go').onclick = async () => {
     const c = cur(); if (!c.target) return; SFX.click();
     try { await call('/api/accounts/' + a.id + '/join', c.target); toast('جاري إدخال ' + c.username + '...'); setTimeout(refresh, 1200); }
-    catch (e) { SFX.error(); toast(e.message, 'bad'); }
+    catch (e) { SFX.error(); if (e.message) toast(e.message, 'bad'); }
   };
   q('.stop').onclick = async () => {
     SFX.click();
@@ -986,8 +2020,8 @@ function buildCard(a){
   q('.del').onclick = async () => {
     if (!confirm('تحذف الحساب ' + cur().username + ' من الموقع؟')) return;
     SFX.click();
-    try { await call('/api/accounts/' + a.id, undefined, 'DELETE'); el.style.transition = '.35s'; el.style.opacity = 0; el.style.transform = 'scale(.92)';
-      setTimeout(refresh, 350); toast('تم حذف الحساب'); } catch {}
+    try { await call('/api/accounts/' + a.id, {}, 'DELETE'); el.style.transition = '.35s'; el.style.opacity = 0; el.style.transform = 'scale(.92)';
+      setTimeout(refresh, 350); toast('تم حذف الحساب'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
   };
   return el;
 }
@@ -997,6 +2031,10 @@ function updateCard(el, a){
   const [txt, cls] = statusOf(a);
   el.classList.toggle('live', !!a.inVoice);
   q('.st').textContent = txt; q('.dot').className = 'dot ' + cls;
+  q('.pdot').className = 'pdot ' + (a.running && a.status === 'connected' ? a.presence : '');
+  q('.cs').textContent = (a.customEmoji ? a.customEmoji + ' ' : '') + (a.customText || '');
+  q('.cs').classList.toggle('hide', !a.customEmoji && !a.customText);
+  q('.ownerw').innerHTML = a.ownerName ? '<span class="owner">' + ico('users') + esc(a.ownerName) + '</span>' : '';
   q('.rn').textContent = a.target ? (a.target.channelName || a.target.channelId) : 'ما اخترت روم';
   q('.gn').textContent = a.target ? (a.target.guildName || '') : 'اضغط "اختيار روم"';
   el.querySelectorAll('.tg').forEach(tg => {
@@ -1004,37 +2042,95 @@ function updateCard(el, a){
     if (document.activeElement !== inp) inp.checked = v;
     tg.classList.toggle('on', v);
   });
+  const chips = [];
+  if (a.autoRejoin) chips.push('<span class="chip">' + ico('clock') + 'يرجع بعد ' + esc(fmtDelay(a.rejoinDelay)) + '</span>');
+  if (a.schedule && a.schedule.on) chips.push('<span class="chip gold">' + ico('clock') + 'جدولة ' + esc(a.schedule.start) + ' ← ' + esc(a.schedule.end) + '</span>');
+  const ch = q('.chips'), html = chips.join('');
+  if (ch.innerHTML !== html) ch.innerHTML = html;
+  ch.classList.toggle('hide', !chips.length);
   q('.stop').classList.toggle('hide', !a.running);
   q('.go').classList.toggle('hide', a.running || !a.target);
 }
 
-/* ================= PICKER MODAL ================= */
-let pk = null; // {acc, step, guilds, channels, guild, channel}
+// per-second counters
+function tick(){
+  let dayTotal = 0;
+  for (const a of accs) {
+    const live = liveMs(a);
+    dayTotal += a.stats.dayMs + (a.stats.since ? Math.max(0, Date.now() - fetchedAt) : 0);
+    const el = document.querySelector('.acard[data-id="' + a.id + '"]'); if (!el) continue;
+    el.querySelector('.u1').textContent = a.stats.since ? clock(live) : '--:--:--';
+    el.querySelector('.u2').textContent = dur(a.stats.dayMs + (a.stats.since ? Math.max(0, Date.now() - fetchedAt) : 0));
+    el.querySelector('.u3').textContent = dur(a.stats.totalMs + (a.stats.since ? Math.max(0, Date.now() - fetchedAt) : 0));
+    if (a.running && a.rejoinAt) el.querySelector('.st').textContent = statusOf(a)[0];
+  }
+  $('sDay').textContent = (dayTotal / 3600000).toFixed(dayTotal < 36000000 ? 1 : 0);
+}
+setInterval(() => { if (authed && view === 'acc') tick(); }, 1000);
 
-function openPicker(acc){
-  pk = { acc, step: 1, guilds: null, channels: null, guild: null, channel: null };
-  $('mAv').innerHTML = avHtml(acc); $('mName').textContent = acc.username;
-  $('st1t').textContent = 'السيرفر'; $('st2t').textContent = 'الروم';
+/* ================= PICKER (single + bulk) ================= */
+let pk = null; // {bulk, accs, sel:Set, src, step, guilds, channels, guild, channel}
+
+function openPicker(list, bulk){
+  pk = { bulk, all: list, sel: new Set(bulk ? [] : [list[0].id]), src: list[0], step: bulk ? 0 : 1, guilds: null, channels: null, guild: null, channel: null };
+  if (bulk) { $('mAv').innerHTML = ico('users'); $('mName').textContent = 'الكل لروم واحد'; $('mSub').textContent = 'اختر الحسابات ثم السيرفر ثم الروم'; }
+  else { $('mAv').innerHTML = avHtml(list[0]); $('mName').textContent = list[0].username; $('mSub').textContent = 'اختر السيرفر ثم الروم'; }
+  $('st0').classList.toggle('hide', !bulk);
+  $('st1n').textContent = bulk ? '2' : '1'; $('st2n').textContent = bulk ? '3' : '2';
+  $('st1t').textContent = 'السيرفر'; $('st2t').textContent = 'الروم'; $('st0t').textContent = 'الحسابات';
+  $('mJoinT').textContent = bulk ? 'التالي' : 'ادخل الروم';
   $('modal').classList.add('open'); $('mSearch').value = '';
-  setStep(1); loadGuilds();
+  if (bulk) { setStep(0); drawAccs(); } else { setStep(1); loadGuilds(); }
 }
 function closePicker(){ $('modal').classList.remove('open'); pk = null; }
 function setStep(n){
   pk.step = n;
+  $('st0').classList.toggle('act', n === 0);
   $('st1').classList.toggle('act', n === 1);
   $('st2').classList.toggle('act', n === 2);
+  $('st1').classList.toggle('dis', pk.bulk && !pk.sel.size);
   $('st2').classList.toggle('dis', !pk.guild);
-  $('mSearch').value = ''; $('mSearch').placeholder = n === 1 ? 'ابحث عن سيرفر...' : 'ابحث عن روم...';
-  $('mJoin').disabled = !(pk.guild && pk.channel);
+  $('selAll').classList.toggle('hide', n !== 0);
+  $('mSearch').value = '';
+  $('mSearch').placeholder = n === 0 ? 'ابحث عن حساب...' : n === 1 ? 'ابحث عن سيرفر...' : 'ابحث عن روم...';
+  if (n === 0) { $('mJoinT').textContent = 'التالي (' + pk.sel.size + ')'; $('mJoin').disabled = !pk.sel.size; }
+  else { $('mJoinT').textContent = pk.bulk ? 'دخّل ' + pk.sel.size + ' حساب' : 'ادخل الروم'; $('mJoin').disabled = !(pk.guild && pk.channel); }
 }
 function loading(){ $('mGrid').innerHTML = '<div class="loading"><svg class="eye"><use href="#dragonEye"/></svg></div>'; }
+function emptyMsg(t, err){ $('mGrid').innerHTML = '<div class="loading" style="color:' + (err ? '#ff6b5b' : 'var(--mut)') + '">' + esc(t) + '</div>'; }
+
+function drawAccs(){
+  const f = $('mSearch').value.trim().toLowerCase();
+  const list = pk.all.filter(a => !f || a.username.toLowerCase().includes(f) || (a.ownerName || '').toLowerCase().includes(f));
+  $('mGrid').innerHTML = list.length ? '' : '<div class="loading" style="color:var(--mut)">ما فيه حسابات</div>';
+  list.forEach((a, i) => {
+    const it = document.createElement('div');
+    it.className = 'item' + (pk.sel.has(a.id) ? ' sel' : ''); it.style.setProperty('--i', Math.min(i, 30));
+    it.innerHTML = '<span class="chk"><span class="box"></span></span>' + (safeImg(a.avatar) ? '<img src="' + esc(a.avatar) + '" alt="">' : '<div class="ph">' + esc((a.username || '?')[0]) + '</div>') +
+      '<span>' + esc(a.username) + (a.ownerName ? ' <small class="muted">· ' + esc(a.ownerName) + '</small>' : '') + '</span>';
+    it.onclick = () => { SFX.toggleSw(!pk.sel.has(a.id)); pk.sel.has(a.id) ? pk.sel.delete(a.id) : pk.sel.add(a.id); it.classList.toggle('sel'); updSel(); };
+    $('mGrid').appendChild(it);
+  });
+  updSel();
+}
+function updSel(){
+  $('selCount').textContent = 'محدد ' + pk.sel.size + ' من ' + pk.all.length;
+  $('selToggle').textContent = pk.sel.size === pk.all.length ? 'إلغاء الكل' : 'تحديد الكل';
+  $('mJoinT').textContent = 'التالي (' + pk.sel.size + ')'; $('mJoin').disabled = !pk.sel.size;
+  $('st1').classList.toggle('dis', !pk.sel.size);
+}
+$('selToggle').onclick = () => {
+  SFX.click();
+  if (pk.sel.size === pk.all.length) pk.sel.clear(); else pk.all.forEach(a => pk.sel.add(a.id));
+  drawAccs();
+};
 
 async function loadGuilds(){
   if (pk.guilds) return drawGuilds();
   loading();
-  const acc = pk.acc;
-  try { const g = await call('/api/accounts/' + acc.id + '/guilds'); if (!pk || pk.acc !== acc) return; pk.guilds = g; drawGuilds(); }
-  catch (e) { $('mGrid').innerHTML = '<div class="loading" style="color:#ff6b5b">' + esc(e.message) + '</div>'; }
+  const src = pk.src;
+  try { const g = await call('/api/accounts/' + src.id + '/guilds'); if (!pk || pk.src !== src) return; pk.guilds = g; drawGuilds(); }
+  catch (e) { emptyMsg(e.message, true); }
 }
 function drawGuilds(){
   const f = $('mSearch').value.trim().toLowerCase();
@@ -1043,7 +2139,7 @@ function drawGuilds(){
   g.forEach((x, i) => {
     const it = document.createElement('div');
     it.className = 'item' + (pk.guild && pk.guild.id === x.id ? ' sel' : ''); it.style.setProperty('--i', Math.min(i, 30));
-    it.innerHTML = (x.icon ? '<img src="' + esc(x.icon) + '" alt="">' : '<div class="ph">' + esc(x.name[0] || '?') + '</div>') + '<span>' + esc(x.name) + '</span>';
+    it.innerHTML = (safeImg(x.icon) ? '<img src="' + esc(x.icon) + '" alt="">' : '<div class="ph">' + esc(x.name[0] || '?') + '</div>') + '<span>' + esc(x.name) + '</span>';
     it.onclick = () => {
       SFX.click();
       pk.guild = x; pk.channel = null; pk.channels = null;
@@ -1056,10 +2152,10 @@ function drawGuilds(){
 async function loadChannels(){
   if (pk.channels) return drawChannels();
   loading();
-  const acc = pk.acc, gid = pk.guild.id;
-  try { const ch = await call('/api/accounts/' + acc.id + '/channels?guild=' + gid);
-    if (!pk || pk.acc !== acc || !pk.guild || pk.guild.id !== gid) return; pk.channels = ch; drawChannels(); }
-  catch (e) { $('mGrid').innerHTML = '<div class="loading" style="color:#ff6b5b">' + esc(e.message) + '</div>'; }
+  const src = pk.src, gid = pk.guild.id;
+  try { const ch = await call('/api/accounts/' + src.id + '/channels?guild=' + encodeURIComponent(gid));
+    if (!pk || pk.src !== src || !pk.guild || pk.guild.id !== gid) return; pk.channels = ch; drawChannels(); }
+  catch (e) { emptyMsg(e.message, true); }
 }
 function drawChannels(){
   const f = $('mSearch').value.trim().toLowerCase();
@@ -1082,52 +2178,96 @@ function drawChannels(){
     $('mGrid').appendChild(it);
   });
 }
-$('mSearch').oninput = () => { if (!pk) return; pk.step === 1 ? (pk.guilds && drawGuilds()) : (pk.channels && drawChannels()); };
-$('st1').onclick = () => { if (!pk) return; SFX.click(); setStep(1); loadGuilds(); };
+$('mSearch').oninput = () => { if (!pk) return; if (pk.step === 0) drawAccs(); else if (pk.step === 1) { if (pk.guilds) drawGuilds(); } else if (pk.channels) drawChannels(); };
+$('st0').onclick = () => { if (!pk || !pk.bulk) return; SFX.click(); setStep(0); drawAccs(); };
+$('st1').onclick = () => { if (!pk || (pk.bulk && !pk.sel.size)) return; SFX.click(); goGuilds(); };
 $('st2').onclick = () => { if (!pk || !pk.guild) return; SFX.click(); setStep(2); loadChannels(); };
+function goGuilds(){
+  if (pk.bulk) {
+    const first = pk.all.find(a => pk.sel.has(a.id));
+    if (!pk.src || !pk.sel.has(pk.src.id)) { pk.src = first; pk.guilds = null; pk.guild = null; pk.channels = null; pk.channel = null; $('st1t').textContent = 'السيرفر'; $('st2t').textContent = 'الروم'; }
+  }
+  setStep(1); loadGuilds();
+}
 $('mClose').onclick = $('mCancel').onclick = () => { SFX.click(); closePicker(); };
 document.querySelector('#modal .bd').onclick = closePicker;
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && pk) closePicker(); });
+
 $('mJoin').onclick = async () => {
-  if (!pk || !pk.guild || !pk.channel) return;
-  const acc = pk.acc, body = { guildId: pk.guild.id, guildName: pk.guild.name, channelId: pk.channel.id, channelName: pk.channel.name };
+  if (!pk) return;
+  if (pk.step === 0) { if (pk.sel.size) { SFX.click(); goGuilds(); } return; }
+  if (!pk.guild || !pk.channel) return;
+  const body = { guildId: pk.guild.id, guildName: pk.guild.name, channelId: pk.channel.id, channelName: pk.channel.name };
   $('mJoin').disabled = true;
   try {
-    await call('/api/accounts/' + acc.id + '/join', body);
-    SFX.click(); closePicker();
-    const card = document.querySelector('[data-id="' + acc.id + '"]');
-    if (card) { const r = card.getBoundingClientRect(); emberBurst(r.left + r.width/2, r.top + r.height/2, 50); }
-    toast('جاري إدخال ' + acc.username + ' إلى ' + body.channelName + '...');
+    if (pk.bulk) {
+      const r = await call('/api/bulk/join', Object.assign({ ids: [...pk.sel] }, body));
+      SFX.success(); closePicker(); emberBurst(innerWidth/2, innerHeight/2, 90);
+      if (r.joined.length) toast('جاري إدخال ' + r.joined.length + ' حساب إلى ' + body.channelName + ' (واحد ورا الثاني)', 'ok');
+      if (r.skipped.length) toast('تخطيت (مو داخلين السيرفر أو التوكن خربان): ' + r.skipped.join('، '), 'bad');
+    } else {
+      const acc = pk.src;
+      await call('/api/accounts/' + acc.id + '/join', body);
+      SFX.click(); closePicker();
+      const card = document.querySelector('[data-id="' + acc.id + '"]');
+      if (card) { const rc = card.getBoundingClientRect(); emberBurst(rc.left + rc.width/2, rc.top + rc.height/2, 50); }
+      toast('جاري إدخال ' + acc.username + ' إلى ' + body.channelName + '...');
+    }
     setTimeout(refresh, 1200);
-  } catch (e) { SFX.error(); toast(e.message, 'bad'); $('mJoin').disabled = false; }
+  } catch (e) { SFX.error(); if (e.message) toast(e.message, 'bad'); if (pk) $('mJoin').disabled = false; }
 };
 
-/* ================= ACTIONS ================= */
-async function refresh(){
-  try { accs = await call('/api/accounts'); if (!authed) showApp(); render(); return true; } catch { return false; }
+$('bulkBtn').onclick = () => {
+  if (!accs.length) { SFX.error(); return toast('ما عندك حسابات', 'bad'); }
+  SFX.open(); openPicker(accs.slice(), true);
+};
+$('stopAll').onclick = async () => {
+  if (!accs.some(a => a.running)) return toast('ما فيه حسابات شغالة');
+  if (!confirm('توقف كل الحسابات الشغالة؟')) return;
+  SFX.click();
+  try { const r = await call('/api/bulk/stop', {}); toast('تم إيقاف ' + r.stopped + ' حساب'); setTimeout(refresh, 1200); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
+
+/* ================= ACCOUNT SETTINGS MODAL ================= */
+let ac = null;
+function openAcc(a){
+  ac = { id: a.id, presence: a.presence };
+  $('aAv').innerHTML = avHtml(a); $('aName').textContent = a.username;
+  $('aAuto').checked = a.autoRejoin; $('aDv').value = a.rejoinDelay.v; $('aDu').value = a.rejoinDelay.u;
+  $('aDelayWrap').classList.toggle('hide', !a.autoRejoin);
+  $('aEmoji').value = a.customEmoji || ''; $('aText').value = a.customText || '';
+  $('aSch').checked = !!(a.schedule && a.schedule.on);
+  $('aStart').value = (a.schedule && a.schedule.start) || '20:00'; $('aEnd').value = (a.schedule && a.schedule.end) || '04:00';
+  $('aSchWrap').classList.toggle('hide', !$('aSch').checked);
+  $('aTz').textContent = 'الأوقات بتوقيت ' + ((ME && ME.tz) || '') + '. إذا وقت الطلوع أصغر من وقت الدخول، معناها يطلع اليوم اللي بعده (مثلاً 20:00 ← 04:00).';
+  markPres(); markPresets();
+  $('amodal').classList.add('open');
 }
-
-$('loginBtn').onclick = async () => {
-  SFX.unlock();
-  const btn = $('loginBtn'); btn.disabled = true;
-  try {
-    await call('/api/login', { password: $('pw').value });
-    $('pw').value = '';
-    SFX.roar();
-    $('flash').classList.remove('go'); void $('flash').offsetWidth; $('flash').classList.add('go');
-    emberBurst(innerWidth/2, innerHeight/2, 120);
-    setTimeout(() => { refresh(); SFX.ambient(); }, 450);
-  } catch (e) {
-    SFX.error(); const p = document.querySelector('#login .panel');
-    p.classList.remove('shake'); void p.offsetWidth; p.classList.add('shake');
-    if (e.message) toast(e.message, 'bad');
-  }
-  btn.disabled = false;
+function markPres(){ document.querySelectorAll('#aPres button').forEach(b => b.classList.toggle('act', b.dataset.p === ac.presence)); }
+function markPresets(){ document.querySelectorAll('#aPresets .chip').forEach(c => c.classList.toggle('gold', c.dataset.v === String($('aDv').value) && c.dataset.u === $('aDu').value)); }
+function closeAcc(){ $('amodal').classList.remove('open'); ac = null; }
+$('aPres').onclick = (e) => { const b = e.target.closest('button'); if (!b || !ac) return; SFX.toggleSw(true); ac.presence = b.dataset.p; markPres(); };
+$('aPresets').onclick = (e) => { const c = e.target.closest('.chip'); if (!c) return; SFX.toggleSw(true); $('aDv').value = c.dataset.v; $('aDu').value = c.dataset.u; markPresets(); };
+$('aDv').oninput = $('aDu').onchange = markPresets;
+$('aAuto').onchange = () => { SFX.toggleSw($('aAuto').checked); $('aDelayWrap').classList.toggle('hide', !$('aAuto').checked); };
+$('aSch').onchange = () => { SFX.toggleSw($('aSch').checked); $('aSchWrap').classList.toggle('hide', !$('aSch').checked); };
+$('aClose').onclick = $('aCancel').onclick = () => { SFX.click(); closeAcc(); };
+document.querySelector('#amodal .bd').onclick = closeAcc;
+$('aSave').onclick = async () => {
+  if (!ac) return;
+  const body = {
+    autoRejoin: $('aAuto').checked,
+    rejoinDelay: { v: parseInt($('aDv').value, 10) || 5, u: $('aDu').value },
+    presence: ac.presence, customEmoji: $('aEmoji').value, customText: $('aText').value,
+    schedule: { on: $('aSch').checked, start: $('aStart').value, end: $('aEnd').value },
+  };
+  $('aSave').disabled = true;
+  try { await call('/api/accounts/' + ac.id + '/settings', body); SFX.success(); toast('تم حفظ الإعدادات', 'ok'); closeAcc(); refresh(); }
+  catch (e) { SFX.error(); if (e.message) toast(e.message, 'bad'); }
+  $('aSave').disabled = false;
 };
-$('pw').onkeydown = (e) => { if (e.key === 'Enter') $('loginBtn').click(); };
-$('logout').onclick = async () => { SFX.click(); try { await call('/api/logout', {}); } catch {} showLogin(); };
-$('sndBtn').onclick = () => { const m = SFX.toggle(); updSndBtn(); if (!m) { SFX.click(); toast('الصوت شغال'); } else toast('الصوت مقفل'); };
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (pk) closePicker(); if (ac) closeAcc(); } });
 
+/* ================= ADD ACCOUNTS ================= */
 $('addBtn').onclick = async () => {
   const btn = $('addBtn'); if (!$('tk').value.trim()) { SFX.error(); toast('حط توكن أول', 'bad'); return; }
   btn.disabled = true; SFX.click(); toast('جاري فحص التوكنات...');
@@ -1138,33 +2278,180 @@ $('addBtn').onclick = async () => {
       const b = btn.getBoundingClientRect(); emberBurst(b.left + b.width/2, b.top, 60); }
     if (r.failed.length) { if (!r.added.length) SFX.error(); toast('فشل: ' + r.failed.join('، '), 'bad'); }
     refresh();
-  } catch (e) { SFX.error(); toast(e.message, 'bad'); }
+  } catch (e) { SFX.error(); if (e.message) toast(e.message, 'bad'); }
   btn.disabled = false;
 };
 
+/* ================= LOG ================= */
+const EV_ICON = { join: '🟢', rejoin: '🔁', kick: '🔴', token: '⛔', moved: '🟠', sched: '⏰', role: '🛡️', info: 'ℹ️' };
+async function loadLog(){
+  try {
+    const ev = await call('/api/events');
+    $('logRows').innerHTML = ev.length ? ev.map((e, i) =>
+      '<div class="row" style="--i:' + Math.min(i, 25) + '"><div class="ic ' + esc(e.type) + '">' + (EV_ICON[e.type] || '•') + '</div>' +
+      '<div class="tx">' + (e.name ? '<b>' + esc(e.name) + '</b> · ' : '') + esc(e.text) + '</div><div class="tm">' + esc(when(e.t)) + '</div></div>'
+    ).join('') : '<div class="empty">ما فيه أحداث للحين</div>';
+  } catch {}
+}
+setInterval(() => { if (authed && view === 'log') loadLog(); }, 6000);
+
+/* ================= MEMBERS (admin) ================= */
+async function loadMembers(){
+  try {
+    const ms = await call('/api/admin/members');
+    $('memCount').textContent = ms.length + ' عضو';
+    $('memRows').innerHTML = ms.length ? '' : '<div class="empty">ما فيه أعضاء للحين. لما أحد عنده الرتبة يسجل دخول بديسكورد، بيطلع هنا.</div>';
+    ms.forEach((m, i) => {
+      const r = document.createElement('div'); r.className = 'row'; r.style.setProperty('--i', i);
+      r.innerHTML = '<div class="av">' + avHtml(m) + '</div><div class="tx"><b>' + esc(m.username || m.id) + '</b>' +
+        (m.revoked ? '<span class="pill bad">انسحبت رتبته</span>' : '<span class="pill ok">نشط</span>') + (m.hasPass ? '' : '<span class="pill">بدون كلمة سر</span>') +
+        '<div class="muted">' + m.accounts + ' حساب · ' + m.live + ' في الرومات' + (m.lastLogin ? ' · آخر دخول ' + esc(when(m.lastLogin)) : '') + '</div></div>' +
+        '<div class="acts"><button class="btn ghost rs">تصفير كلمة السر</button><button class="btn danger dl">حذف</button></div>';
+      r.querySelector('.rs').onclick = async () => {
+        if (!confirm('تصفر كلمة سر ' + m.username + '؟ بيطلع من الموقع، ولما يدخل مرة ثانية بديسكورد يسوي كلمة سر جديدة.')) return;
+        try { await call('/api/admin/members/' + m.id + '/reset', {}); SFX.success(); toast('تم التصفير', 'ok'); loadMembers(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+      };
+      r.querySelector('.dl').onclick = async () => {
+        if (!confirm('تحذف ' + m.username + ' وكل حساباته (' + m.accounts + ') من الموقع؟')) return;
+        try { await call('/api/admin/members/' + m.id, {}, 'DELETE'); SFX.click(); toast('تم الحذف'); loadMembers(); refresh(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+      };
+      $('memRows').appendChild(r);
+    });
+  } catch {}
+}
+
+/* ================= SETTINGS ================= */
+let gsel = null;
+async function loadSettings(){
+  // webhook (everyone)
+  try { const w = await call('/api/webhook'); $('whUrl').value = w.url || ''; } catch {}
+  $('whNote').textContent = ME.kind === 'admin'
+    ? 'هذا الويب هوك العام: يوصله تنبيه عن كل الحسابات وكل الأعضاء، ويوصله تنبيه لما أحد يدخل كأدمن.'
+    : 'حط رابط Webhook من روم خاص فيك، ويوصلك تنبيه لما حساباتك تدخل أو تنطرد أو يخرب توكنها.';
+  if (ME.kind !== 'admin') { $('weakWarn').innerHTML = ''; return; }
+  try {
+    const s = await call('/api/admin/settings');
+    $('weakWarn').innerHTML = s.weakPass ? '<div class="callout">⚠️ كلمة سر الأدمن (SITE_PASSWORD) قصيرة. غيّرها في Railway لكلمة 12 خانة أو أكثر، فيها حروف وأرقام ورموز.</div>' : '<div class="callout ok">✓ كلمة سر الأدمن قوية.</div>';
+    $('oauthState').innerHTML = s.oauth
+      ? '<div class="callout ok">✓ دخول ديسكورد مفعّل.</div>'
+      : '<div class="callout">دخول ديسكورد مو مفعّل للحين. لازم تضيف <code>DISCORD_CLIENT_ID</code> و <code>DISCORD_CLIENT_SECRET</code> في Railway، وتحط رابط الـ Redirect هذا في إعدادات تطبيقك في Discord Developer Portal:' +
+        '<div class="copyline"><code id="cbUrl">' + esc(s.callback) + '</code><button class="btn ghost" id="cbCopy">نسخ</button></div></div>';
+    const cb = $('cbCopy'); if (cb) cb.onclick = () => copyText(s.callback);
+    $('curRole').innerHTML = s.gate.roleId ? roleChip({ name: s.gate.roleName || s.gate.roleId, color: s.gate.roleHex }) + (s.gate.guildName ? ' <span class="muted">في ' + esc(s.gate.guildName) + '</span>' : '') : '<span class="muted">ما فيه رتبة، يعني دخول الأعضاء مقفل</span>';
+    $('maxPer').value = s.maxPerMember;
+    $('gGid').value = s.gate.guildId || ''; $('gRid').value = s.gate.roleId || '';
+    $('gAcc').innerHTML = '<option value="">اختر حساب</option>' + accs.filter(a => a.status !== 'invalid token').map(a => '<option value="' + esc(a.id) + '">' + esc(a.username) + '</option>').join('');
+    $('gGuild').innerHTML = '<option>السيرفر</option>'; $('gGuild').disabled = true; $('gRolesWrap').classList.add('hide');
+  } catch {}
+}
+$('gAcc').onchange = async () => {
+  const id = $('gAcc').value; $('gRolesWrap').classList.add('hide');
+  if (!id) { $('gGuild').disabled = true; return; }
+  $('gGuild').innerHTML = '<option>جاري التحميل...</option>'; $('gGuild').disabled = true;
+  try {
+    const g = await call('/api/accounts/' + id + '/guilds');
+    $('gGuild').innerHTML = '<option value="">اختر السيرفر</option>' + g.map(x => '<option value="' + esc(x.id) + '">' + esc(x.name) + '</option>').join('');
+    $('gGuild').disabled = false;
+  } catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
+$('gGuild').onchange = async () => {
+  const gid = $('gGuild').value, acc = $('gAcc').value; if (!gid) return;
+  const gname = $('gGuild').selectedOptions[0].textContent;
+  $('gRoles').innerHTML = '<span class="muted">جاري التحميل...</span>'; $('gRolesWrap').classList.remove('hide');
+  try {
+    const roles = await call('/api/admin/roles?account=' + encodeURIComponent(acc) + '&guild=' + encodeURIComponent(gid));
+    $('gRoles').innerHTML = '';
+    roles.forEach(r => {
+      const c = document.createElement('span'); c.className = 'rolechip';
+      c.innerHTML = '<i style="background:' + esc(r.hex) + ';color:' + esc(r.hex) + '"></i><span>' + esc(r.name) + '</span>';
+      c.onclick = async () => {
+        if (!confirm('تخلي الرتبة "' + r.name + '" هي المطلوبة للدخول؟')) return;
+        try {
+          await call('/api/admin/settings', { gate: { guildId: gid, guildName: gname, roleId: r.id, roleName: r.name, roleColor: r.color } });
+          SFX.success(); toast('تم حفظ الرتبة', 'ok'); loadSettings();
+        } catch (e) { if (e.message) toast(e.message, 'bad'); }
+      };
+      $('gRoles').appendChild(c);
+    });
+    if (!roles.length) $('gRoles').innerHTML = '<span class="muted">ما فيه رتب</span>';
+  } catch (e) { $('gRoles').innerHTML = '<span class="muted">' + esc(e.message) + '</span>'; }
+};
+$('gManual').onclick = async () => {
+  const gid = $('gGid').value.trim(), rid = $('gRid').value.trim();
+  if (!/^\\d{5,25}$/.test(gid) || !/^\\d{5,25}$/.test(rid)) return toast('الأرقام غير صحيحة', 'bad');
+  try { await call('/api/admin/settings', { gate: { guildId: gid, roleId: rid, roleName: 'رتبة ' + rid.slice(-4) } }); SFX.success(); toast('تم الحفظ', 'ok'); loadSettings(); }
+  catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
+$('gClear').onclick = async () => {
+  if (!confirm('تلغي الرتبة؟ ما راح يقدر أي عضو يدخل لين تحدد رتبة جديدة.')) return;
+  try { await call('/api/admin/settings', { gate: { guildId: '', roleId: '' } }); toast('تم الإلغاء'); loadSettings(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
+$('maxSave').onclick = async () => {
+  try { await call('/api/admin/settings', { maxPerMember: $('maxPer').value }); SFX.success(); toast('تم الحفظ', 'ok'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
+$('whSave').onclick = async () => {
+  try { await call('/api/webhook', { url: $('whUrl').value.trim() }); SFX.success(); toast('تم الحفظ', 'ok'); } catch (e) { SFX.error(); if (e.message) toast(e.message, 'bad'); }
+};
+$('whTest').onclick = async () => {
+  try { await call('/api/webhook/test', {}); toast('أرسلت رسالة تجربة، شيك الروم', 'ok'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
+$('cpBtn').onclick = async () => {
+  if ($('cpNew').value.length < 8) return toast('كلمة السر الجديدة لازم تكون 8 خانات أو أكثر', 'bad');
+  try { await call('/api/me/password', { old: $('cpOld').value, new: $('cpNew').value }); $('cpOld').value = ''; $('cpNew').value = ''; SFX.success(); toast('تم تغيير كلمة السر، وانطردت الأجهزة الثانية', 'ok'); }
+  catch (e) { SFX.error(); if (e.message) toast(e.message, 'bad'); }
+};
+$('logoutAll').onclick = async () => {
+  if (!confirm('تطلع من الموقع في كل الأجهزة؟')) return;
+  try { await call('/api/logout-all', {}); } catch {}
+  showLogin();
+};
 $('expBtn').onclick = async () => {
   SFX.click();
   const o = $('expOut');
   if (!o.classList.contains('hide')) { o.classList.add('hide'); o.textContent = ''; $('cpyBtn').classList.add('hide'); $('expBtn').textContent = 'إظهار النص'; return; }
-  try { const r = await call('/api/export'); o.textContent = r.value; o.classList.remove('hide'); $('cpyBtn').classList.remove('hide'); $('expBtn').textContent = 'إخفاء'; } catch {}
+  try { const r = await call('/api/admin/export'); o.textContent = r.value; o.classList.remove('hide'); $('cpyBtn').classList.remove('hide'); $('expBtn').textContent = 'إخفاء'; } catch {}
 };
-$('cpyBtn').onclick = async () => {
-  try { await navigator.clipboard.writeText($('expOut').textContent); SFX.success(); toast('تم النسخ', 'ok'); }
+async function copyText(t){
+  try { await navigator.clipboard.writeText(t); SFX.success(); toast('تم النسخ', 'ok'); }
   catch { toast('ما قدرت أنسخ، ظلّل النص وانسخه يدوي', 'bad'); }
-};
+}
+$('cpyBtn').onclick = () => copyText($('expOut').textContent);
+
+$('logout').onclick = async () => { SFX.click(); try { await call('/api/logout', {}); } catch {} showLogin(); };
+$('sndBtn').onclick = () => { const m = SFX.toggle(); updSndBtn(); if (!m) { SFX.click(); toast('الصوت شغال'); } else toast('الصوت مقفل'); };
 
 /* ================= BOOT ================= */
+async function boot(afterLogin){
+  try { ME = await call('/api/me'); } catch { return false; }
+  showApp();
+  if (afterLogin) setView('acc');
+  await refresh();
+  return true;
+}
 (async () => {
+  const qs = new URLSearchParams(location.search);
   const minSplash = new Promise(r => setTimeout(r, 1900));
-  const ok = await refresh();
+  let ok = false, mode = 'login';
+  if (qs.get('step') === 'pass') mode = 'pass';
+  else if (qs.get('denied')) mode = 'denied';
+  else {
+    try { ME = await (await fetch('/api/me', { credentials: 'same-origin' })).json(); ok = !!(ME && ME.kind); } catch {}
+  }
   await minSplash;
-  if (!ok) showLogin();
+  if (mode === 'pass') showPassStep();
+  else if (mode === 'denied') showDenied(qs.get('denied'));
+  else if (ok) { showApp(); await refresh(); document.addEventListener('pointerdown', () => SFX.ambient(), { once: true }); }
+  else {
+    await showLogin();
+    const err = qs.get('err');
+    if (err) {
+      const msg = { oauth: 'دخول ديسكورد مو جاهز أو صار خطأ، جرب مرة ثانية', state: 'انتهت صلاحية الطلب، جرب مرة ثانية', cancel: 'لغيت تسجيل الدخول', rate: 'محاولات كثيرة، انتظر شوي' }[err];
+      if (msg) toast(msg, 'bad');
+      history.replaceState(null, '', '/');
+    }
+  }
   $('splash').classList.add('done');
   setTimeout(() => { const s = $('splash'); if (s) s.remove(); }, 1000);
-  if (ok) {
-    // ambient can only start after a user gesture
-    document.addEventListener('pointerdown', () => SFX.ambient(), { once: true });
-  }
   setInterval(() => { if (authed) refresh(); }, 4000);
 })();
 </script>
