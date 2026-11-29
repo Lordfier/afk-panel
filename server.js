@@ -1,4 +1,4 @@
-// DRACO - Discord AFK Voice Panel (multi account, clan members, role gate)
+// DRACO - Discord AFK Voice Panel (multi account, clan members, multi-role gate, bans)
 // Node.js 22+ (built-in fetch & WebSocket) - no dependencies
 const http = require('http');
 const crypto = require('crypto');
@@ -63,7 +63,7 @@ function inWindow(min, start, end) {
 // ---------------- state ----------------
 let accounts = [];
 let members = [];   // {id, username, avatar, passHash, salt, webhook, createdAt, lastLogin, oauth:{access, refresh, exp}, lastCheck}
-let settings = { gate: { guildId: '', guildName: '', roleId: '', roleName: '', roleColor: 0 }, maxPerMember: 5, webhook: '' };
+let settings = { gate: { guildId: '', guildName: '', roles: [] }, maxPerMember: 5, webhook: '', bans: [] };
 let events = [];
 
 let saveTimer = null;
@@ -356,7 +356,13 @@ function load() {
   st = st || {};
   members = Array.isArray(st.members) ? st.members : [];
   settings = Object.assign(settings, st.settings || {});
-  settings.gate = Object.assign({ guildId: '', guildName: '', roleId: '', roleName: '', roleColor: 0 }, settings.gate || {});
+  settings.gate = Object.assign({ guildId: '', guildName: '', roles: [] }, settings.gate || {});
+  if (!Array.isArray(settings.gate.roles)) settings.gate.roles = [];
+  if (settings.gate.roleId && !settings.gate.roles.some((r) => r.id === settings.gate.roleId)) {
+    settings.gate.roles.push({ id: settings.gate.roleId, name: settings.gate.roleName || '', color: Number(settings.gate.roleColor) || 0 });
+  }
+  delete settings.gate.roleId; delete settings.gate.roleName; delete settings.gate.roleColor;
+  if (!Array.isArray(settings.bans)) settings.bans = [];
   events = Array.isArray(st.events) ? st.events : [];
   accounts = (st.accounts || []).filter((c) => c && c.token).map((c) => new Account(c));
   let i = 0;
@@ -425,14 +431,15 @@ async function memberAccess(m) {
 // true = has role, false = no role, null = could not check
 async function hasRole(access) {
   const g = settings.gate;
-  if (!g.guildId || !g.roleId) return false;
+  if (!g.guildId || !g.roles.length) return false;
   const r = await fetch(API + '/users/@me/guilds/' + g.guildId + '/member', { headers: { Authorization: 'Bearer ' + access } });
   if (r.status === 404 || r.status === 403 || r.status === 401) return false;
   if (!r.ok) return null;
   const j = await r.json();
-  return Array.isArray(j.roles) && j.roles.includes(g.roleId);
+  return Array.isArray(j.roles) && g.roles.some((r) => j.roles.includes(r.id));
 }
 async function recheck(m) {
+  if (isBanned(m.id)) return false;
   const acc = await memberAccess(m);
   if (acc === null) return true; // Discord hiccup: don't punish
   const ok = acc ? await hasRole(acc).catch(() => null) : false;
@@ -460,6 +467,12 @@ setInterval(async () => {
 const SESSION_MS = 7 * 86400000;
 const sessions = new Map();  // sid -> {kind:'admin'|'member', id, exp}
 const pending = new Map();   // pid -> {member data, exp}
+function isBanned(id) { return settings.bans.some((b) => b.id === String(id)); }
+function enforceBan(id) {
+  for (const [sid, s] of sessions) if (s.kind === 'member' && s.id === id) sessions.delete(sid);
+  for (const [pid, pd] of pending) if (pd.id === id) pending.delete(pid);
+  accounts.filter((a) => a.owner === id && a.running).forEach((a) => a.stop());
+}
 const newSid = () => crypto.randomBytes(32).toString('base64url');
 function getSession(sid) {
   if (!sid || sid.length > 100) return null;
@@ -541,8 +554,7 @@ async function checkToken(t) {
 }
 const avatarUrl = (id, hash) => hash ? 'https://cdn.discordapp.com/avatars/' + id + '/' + hash + '.png?size=64' : null;
 function publicRole() {
-  const g = settings.gate;
-  return g.roleId ? { name: g.roleName || 'رتبة', color: roleHex(g.roleColor), guild: g.guildName } : null;
+  return settings.gate.roles.map((r) => ({ name: r.name || 'رتبة', color: roleHex(r.color) }));
 }
 
 // =============== Server ===============
@@ -581,7 +593,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---------- Discord OAuth ----------
     if (req.method === 'GET' && p === '/auth/discord') {
-      if (!OAUTH_ON || !settings.gate.roleId) return redirect(res, '/?err=oauth');
+      if (!OAUTH_ON || !settings.gate.roles.length) return redirect(res, '/?err=oauth');
       const state = crypto.randomBytes(16).toString('hex');
       const q = new URLSearchParams({
         client_id: CLIENT_ID, response_type: 'code', redirect_uri: baseUrl(req) + '/auth/callback',
@@ -601,6 +613,7 @@ const server = http.createServer(async (req, res) => {
       const ur = await fetch(API + '/users/@me', { headers: { Authorization: 'Bearer ' + t.access_token } });
       if (!ur.ok) return redirect(res, '/?err=oauth');
       const u = await ur.json();
+      if (isBanned(u.id)) return redirect(res, '/?denied=ban', { 'Set-Cookie': ck('ostate', '', 0) });
       const ok = await hasRole(t.access_token).catch(() => null);
       if (ok !== true) return redirect(res, '/?denied=' + (ok === null ? 'err' : '1'), { 'Set-Cookie': ck('ostate', '', 0) });
       const pid = crypto.randomBytes(24).toString('hex');
@@ -613,7 +626,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---------- public ----------
     if (req.method === 'GET' && p === '/api/public') {
-      return json(res, 200, { discordLogin: OAUTH_ON && !!settings.gate.roleId, role: publicRole() });
+      return json(res, 200, { discordLogin: OAUTH_ON && settings.gate.roles.length > 0, roles: publicRole() });
     }
     if (req.method === 'GET' && p === '/api/pending') {
       const pd = ckz.pend ? pending.get(ckz.pend) : null;
@@ -624,6 +637,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/member/login') {
       const pd = ckz.pend ? pending.get(ckz.pend) : null;
       if (!pd || pd.exp < Date.now()) return json(res, 400, { error: 'انتهت المهلة، سجل دخول من جديد' });
+      if (isBanned(pd.id)) return json(res, 403, { error: 'تم حظرك من الموقع' });
       const lb = bucket(req, 'mlogin', 15 * 60000);
       if (lb.n >= 6 || tooManyGlobal()) return json(res, 429, { error: 'محاولات كثيرة، انتظر 15 دقيقة' });
       const { password } = await readBody(req, 4000);
@@ -668,7 +682,7 @@ const server = http.createServer(async (req, res) => {
     const isAdmin = sess.kind === 'admin';
     const me = isAdmin ? null : members.find((x) => x.id === sess.id);
     if (!isAdmin) {
-      if (!me || me.revoked) { sessions.delete(ckz.sid); return json(res, 401, { error: 'unauthorized' }); }
+      if (!me || me.revoked || isBanned(me.id)) { sessions.delete(ckz.sid); return json(res, 401, { error: 'unauthorized' }); }
       if (Date.now() - (me.lastCheck || 0) > 10 * 60000) {
         const ok = await recheck(me);
         if (!ok) return json(res, 401, { error: 'unauthorized' });
@@ -702,8 +716,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && p === '/api/me') {
       return json(res, 200, isAdmin
-        ? { kind: 'admin', who: 'admin:admin', username: 'الأدمن', avatar: null, role: publicRole(), tz: TZ }
-        : { kind: 'member', who: 'member:' + me.id, username: me.username, avatar: me.avatar, role: publicRole(), limit: settings.maxPerMember, tz: TZ });
+        ? { kind: 'admin', who: 'admin:admin', username: 'الأدمن', avatar: null, roles: publicRole(), tz: TZ }
+        : { kind: 'member', who: 'member:' + me.id, username: me.username, avatar: me.avatar, roles: publicRole(), limit: settings.maxPerMember, tz: TZ });
     }
 
     if (req.method === 'GET' && p === '/api/accounts') {
@@ -795,7 +809,7 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === 'GET' && p === '/api/admin/settings') {
         return json(res, 200, {
-          gate: { ...settings.gate, roleHex: roleHex(settings.gate.roleColor) }, maxPerMember: settings.maxPerMember,
+          gate: { guildId: settings.gate.guildId, guildName: settings.gate.guildName, roles: settings.gate.roles.map((r) => ({ id: r.id, name: r.name, color: r.color, hex: roleHex(r.color) })) }, maxPerMember: settings.maxPerMember,
           oauth: OAUTH_ON, callback: baseUrl(req) + '/auth/callback', tz: TZ, weakPass: WEAK_ADMIN_PASS,
           sessions: sessions.size,
         });
@@ -804,13 +818,22 @@ const server = http.createServer(async (req, res) => {
         const b = await readBody(req);
         if (b.gate) {
           const g = b.gate;
-          if ((g.guildId && !isId(g.guildId)) || (g.roleId && !isId(g.roleId))) return json(res, 400, { error: 'الأرقام غير صحيحة' });
+          const list = Array.isArray(g.roles) ? g.roles : [];
+          if ((g.guildId && !isId(g.guildId)) || list.length > 25 || list.some((r) => !r || !isId(r.id))) return json(res, 400, { error: 'الأرقام غير صحيحة' });
+          if (list.length && !g.guildId) return json(res, 400, { error: 'لازم تحدد السيرفر' });
+          const seen = new Set(), roles = [];
+          for (const r of list) {
+            if (seen.has(String(r.id))) continue;
+            seen.add(String(r.id));
+            roles.push({ id: String(r.id), name: String(r.name || '').slice(0, 100), color: Number(r.color) || 0 });
+          }
           settings.gate = {
-            guildId: g.guildId || '', guildName: String(g.guildName || '').slice(0, 100),
-            roleId: g.roleId || '', roleName: String(g.roleName || '').slice(0, 100), roleColor: Number(g.roleColor) || 0,
+            guildId: roles.length ? String(g.guildId) : '',
+            guildName: roles.length ? String(g.guildName || '').slice(0, 100) : '',
+            roles,
           };
           members.forEach((m) => { m.lastCheck = 0; });
-          log(null, 'role', settings.gate.roleId ? 'تم تحديد رتبة الدخول: ' + (settings.gate.roleName || settings.gate.roleId) : 'تم إلغاء رتبة الدخول', { name: 'الأدمن', webhook: false });
+          log(null, 'role', roles.length ? 'تم تحديث رتب الدخول: ' + roles.map((r) => r.name || r.id).join('، ') : 'تم إلغاء رتب الدخول', { name: 'الأدمن', webhook: false });
         }
         if (b.maxPerMember !== undefined) settings.maxPerMember = Math.max(0, Math.min(50, parseInt(b.maxPerMember, 10) || 0));
         save();
@@ -828,7 +851,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'GET' && p === '/api/admin/members') {
         return json(res, 200, members.map((m) => ({
-          id: m.id, username: m.username, avatar: m.avatar, lastLogin: m.lastLogin, revoked: !!m.revoked, hasPass: !!m.passHash,
+          id: m.id, username: m.username, avatar: m.avatar, lastLogin: m.lastLogin, revoked: !!m.revoked, banned: isBanned(m.id), hasPass: !!m.passHash,
           accounts: accounts.filter((a) => a.owner === m.id).length,
           live: accounts.filter((a) => a.owner === m.id && a.inVoice).length,
         })));
@@ -849,6 +872,30 @@ const server = http.createServer(async (req, res) => {
           accounts = accounts.filter((a) => a.owner !== m.id);
           members = members.filter((x) => x !== m);
           log(null, 'info', 'تم حذف العضو وحساباته (' + own.length + ')', { name: m.username, webhook: false });
+          save(); return json(res, 200, { ok: true });
+        }
+      }
+      const bm = p.match(/^\/api\/admin\/bans(?:\/(\d+))?$/);
+      if (bm) {
+        if (req.method === 'GET' && !bm[1]) return json(res, 200, settings.bans.slice().reverse());
+        if (req.method === 'POST' && !bm[1]) {
+          const b = await readBody(req);
+          const id = String(b.id || '').trim();
+          if (!isId(id)) return json(res, 400, { error: 'الأيدي غير صحيح' });
+          if (isBanned(id)) return json(res, 400, { error: 'هذا الشخص محظور من قبل' });
+          const mem = members.find((x) => x.id === id);
+          const name = (mem && mem.username) || String(b.username || '').slice(0, 60);
+          settings.bans.push({ id, username: name, reason: String(b.reason || '').slice(0, 200), at: Date.now() });
+          enforceBan(id);
+          log(null, 'role', 'تم حظر الشخص من الموقع' + (b.reason ? ' (' + String(b.reason).slice(0, 100) + ')' : ''), { name: name || id, webhook: false });
+          save(); return json(res, 200, { ok: true });
+        }
+        if (req.method === 'DELETE' && bm[1]) {
+          const n = settings.bans.length;
+          const old = settings.bans.find((x) => x.id === bm[1]);
+          settings.bans = settings.bans.filter((x) => x.id !== bm[1]);
+          if (settings.bans.length === n) return json(res, 404, { error: 'مو محظور' });
+          log(null, 'info', 'تم فك الحظر', { name: (old && old.username) || bm[1], webhook: false });
           save(); return json(res, 200, { ok: true });
         }
       }
@@ -1482,6 +1529,12 @@ const PAGE = `<!doctype html>
       <div class="ptitle"><i></i>أعضاء الكلان<small id="memCount"></small></div>
       <div class="rows" id="memRows"></div>
     </div>
+    <div class="panel adm" style="margin-top:14px"><span class="crn a"></span><span class="crn b"></span>
+      <div class="ptitle"><i></i>المحظورين<small id="banCount"></small></div>
+      <div class="two"><input type="text" id="banId" placeholder="Discord ID للشخص" inputmode="numeric"><input type="text" id="banReason" placeholder="السبب (اختياري)" maxlength="200"></div>
+      <button class="btn danger mt" id="banAdd">حظر</button>
+      <div class="rows mt" id="banRows"></div>
+    </div>
   </div>
 
   <!-- ===== settings view ===== -->
@@ -1491,7 +1544,7 @@ const PAGE = `<!doctype html>
         <div class="ptitle"><i></i>بوابة الرتبة</div>
         <div id="oauthState"></div>
         <div class="field">
-          <label class="lb">الرتبة المطلوبة للدخول حالياً</label>
+          <label class="lb">الرتب المطلوبة للدخول حالياً (يكفي وحدة منها، اضغط على الرتبة لإزالتها)</label>
           <div id="curRole"></div>
         </div>
         <div class="field">
@@ -1499,16 +1552,16 @@ const PAGE = `<!doctype html>
           <div class="two"><select id="gAcc"></select><select id="gGuild" disabled><option>السيرفر</option></select></div>
         </div>
         <div class="field hide" id="gRolesWrap">
-          <label class="lb">اضغط على الرتبة</label>
+          <label class="lb">اضغط على الرتب اللي تبيها (تقدر تختار أكثر من وحدة، واضغط مرة ثانية للإزالة)</label>
           <div class="rolegrid" id="gRoles"></div>
         </div>
         <details>
           <summary>إدخال يدوي بالأرقام (ID)</summary>
           <div class="two mt"><input type="text" id="gGid" placeholder="Server ID" inputmode="numeric"><input type="text" id="gRid" placeholder="Role ID" inputmode="numeric"></div>
-          <button class="btn ghost mt" id="gManual">حفظ</button>
+          <button class="btn ghost mt" id="gManual">إضافة الرتبة</button>
         </details>
         <div style="display:flex;gap:8px" class="mt">
-          <button class="btn danger" id="gClear">إلغاء الرتبة (قفل دخول الأعضاء)</button>
+          <button class="btn danger" id="gClear">إلغاء كل الرتب (قفل دخول الأعضاء)</button>
         </div>
         <div class="field">
           <label class="lb">أقصى عدد حسابات لكل عضو</label>
@@ -1762,6 +1815,7 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&a
 const ico = (n) => '<svg><use href="#i-' + n + '"/></svg>';
 const safeImg = (u) => /^https:\\/\\/cdn\\.discordapp\\.com\\//.test(u || '') ? u : '';
 const avHtml = (a) => safeImg(a && a.avatar) ? '<img src="' + esc(a.avatar) + '" alt="">' : esc(((a && a.username) || '?')[0].toUpperCase());
+const roleChips = (rs) => rs && rs.length ? rs.map((r) => roleChip(r)).join(' ') : '<span class="muted">ما فيه رتبة محددة</span>';
 const roleChip = (r) => r ? '<span class="rolechip"><i style="background:' + esc(r.color) + ';color:' + esc(r.color) + '"></i><span>' + esc(r.name) + '</span></span>' : '<span class="muted">ما فيه رتبة محددة</span>';
 const pad = (n) => String(n).padStart(2, '0');
 function clock(ms){ const s = Math.floor(ms/1000); return pad(Math.floor(s/3600)) + ':' + pad(Math.floor(s/60)%60) + ':' + pad(s%60); }
@@ -1821,7 +1875,7 @@ async function showLogin(){
   try { pub = await call('/api/public'); } catch {}
   if (pub.discordLogin) {
     $('lgDiscord').classList.remove('hide'); $('lgAdmin').classList.add('hide'); $('toDiscord').classList.remove('hide');
-    $('lgRole').innerHTML = roleChip(pub.role);
+    $('lgRole').innerHTML = roleChips(pub.roles);
   } else {
     $('lgDiscord').classList.add('hide'); $('lgAdmin').classList.remove('hide'); $('toDiscord').classList.add('hide');
     setTimeout(() => $('pw').focus(), 60);
@@ -1882,10 +1936,12 @@ async function showDenied(kind){
   $('app').classList.add('hide'); $('login').classList.remove('hide'); lgShow('lgDenied');
   SFX.error();
   let pub = {}; try { pub = await call('/api/public'); } catch {}
-  $('dnText').textContent = kind === 'err'
+  $('dnText').textContent = kind === 'ban'
+    ? 'تم حظرك من الموقع.'
+    : kind === 'err'
     ? 'ما قدرنا نتحقق من رتبتك الحين، جرب بعد شوي.'
-    : 'حسابك ما عنده الرتبة المطلوبة، أو إنك مو داخل سيرفر الكلان.';
-  $('dnRole').innerHTML = pub.role ? 'الرتبة المطلوبة: ' + roleChip(pub.role) : '';
+    : 'حسابك ما عنده أي رتبة من الرتب المطلوبة، أو إنك مو داخل سيرفر الكلان.';
+  $('dnRole').innerHTML = kind !== 'ban' && pub.roles && pub.roles.length ? 'يكفي وحدة من هذي الرتب: ' + roleChips(pub.roles) : '';
   history.replaceState(null, '', '/');
 }
 
@@ -1896,7 +1952,7 @@ function showApp(){
   const adm = ME.kind === 'admin';
   document.querySelectorAll('.adm').forEach(el => el.classList.toggle('hide', !adm));
   $('uAv').innerHTML = avHtml(ME); $('uName').textContent = ME.username;
-  $('uKind').innerHTML = adm ? 'أدمن' : (ME.role ? esc(ME.role.name) : 'عضو');
+  $('uKind').innerHTML = adm ? 'أدمن' : (ME.roles && ME.roles.length ? esc(ME.roles[0].name) : 'عضو');
   $('limitTxt').textContent = adm ? '' : '';
   $('chPass').classList.toggle('hide', adm);
   updSndBtn();
@@ -2307,12 +2363,20 @@ async function loadMembers(){
     ms.forEach((m, i) => {
       const r = document.createElement('div'); r.className = 'row'; r.style.setProperty('--i', i);
       r.innerHTML = '<div class="av">' + avHtml(m) + '</div><div class="tx"><b>' + esc(m.username || m.id) + '</b>' +
-        (m.revoked ? '<span class="pill bad">انسحبت رتبته</span>' : '<span class="pill ok">نشط</span>') + (m.hasPass ? '' : '<span class="pill">بدون كلمة سر</span>') +
+        (m.banned ? '<span class="pill bad">محظور</span>' : '') + (m.revoked ? '<span class="pill bad">انسحبت رتبته</span>' : '<span class="pill ok">نشط</span>') + (m.hasPass ? '' : '<span class="pill">بدون كلمة سر</span>') +
         '<div class="muted">' + m.accounts + ' حساب · ' + m.live + ' في الرومات' + (m.lastLogin ? ' · آخر دخول ' + esc(when(m.lastLogin)) : '') + '</div></div>' +
-        '<div class="acts"><button class="btn ghost rs">تصفير كلمة السر</button><button class="btn danger dl">حذف</button></div>';
+        '<div class="acts"><button class="btn ghost rs">تصفير كلمة السر</button><button class="btn danger bn">' + (m.banned ? 'فك الحظر' : 'حظر') + '</button><button class="btn danger dl">حذف</button></div>';
       r.querySelector('.rs').onclick = async () => {
         if (!confirm('تصفر كلمة سر ' + m.username + '؟ بيطلع من الموقع، ولما يدخل مرة ثانية بديسكورد يسوي كلمة سر جديدة.')) return;
         try { await call('/api/admin/members/' + m.id + '/reset', {}); SFX.success(); toast('تم التصفير', 'ok'); loadMembers(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+      };
+      r.querySelector('.bn').onclick = async () => {
+        if (m.banned) {
+          try { await call('/api/admin/bans/' + m.id, {}, 'DELETE'); SFX.success(); toast('تم فك الحظر', 'ok'); loadMembers(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+          return;
+        }
+        if (!confirm('تحظر ' + m.username + '؟ بيطلع من الموقع وتوقف حساباته، وما يقدر يدخل مرة ثانية.')) return;
+        try { await call('/api/admin/bans', { id: m.id, username: m.username }); SFX.success(); toast('تم الحظر', 'ok'); loadMembers(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
       };
       r.querySelector('.dl').onclick = async () => {
         if (!confirm('تحذف ' + m.username + ' وكل حساباته (' + m.accounts + ') من الموقع؟')) return;
@@ -2321,10 +2385,57 @@ async function loadMembers(){
       $('memRows').appendChild(r);
     });
   } catch {}
+  loadBans();
 }
+async function loadBans(){
+  try {
+    const bs = await call('/api/admin/bans');
+    $('banCount').textContent = bs.length ? bs.length + ' محظور' : '';
+    $('banRows').innerHTML = bs.length ? '' : '<div class="empty">ما فيه أحد محظور</div>';
+    bs.forEach((b, i) => {
+      const r = document.createElement('div'); r.className = 'row'; r.style.setProperty('--i', i);
+      r.innerHTML = '<div class="tx"><b>' + esc(b.username || b.id) + '</b><span class="pill bad">محظور</span><div class="muted">ID: ' + esc(b.id) + (b.reason ? ' · ' + esc(b.reason) : '') + ' · ' + esc(when(b.at)) + '</div></div><div class="acts"><button class="btn ghost ub">فك الحظر</button></div>';
+      r.querySelector('.ub').onclick = async () => {
+        try { await call('/api/admin/bans/' + b.id, {}, 'DELETE'); SFX.success(); toast('تم فك الحظر', 'ok'); loadMembers(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+      };
+      $('banRows').appendChild(r);
+    });
+  } catch {}
+}
+$('banAdd').onclick = async () => {
+  const id = $('banId').value.trim();
+  if (!/^\\d{5,25}$/.test(id)) return toast('الأيدي غير صحيح', 'bad');
+  if (!confirm('تحظر هذا الشخص؟ ما راح يقدر يدخل الموقع لين تفك عنه الحظر.')) return;
+  try { await call('/api/admin/bans', { id, reason: $('banReason').value.trim() }); SFX.success(); toast('تم الحظر', 'ok'); $('banId').value = ''; $('banReason').value = ''; loadMembers(); }
+  catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
 
 /* ================= SETTINGS ================= */
 let gsel = null;
+let curGate = { guildId: '', guildName: '', roles: [] };
+function renderCurRoles(){
+  const el = $('curRole');
+  if (!curGate.roles.length) { el.innerHTML = '<span class="muted">ما فيه رتب، يعني دخول الأعضاء مقفل</span>'; return; }
+  el.innerHTML = '';
+  curGate.roles.forEach(r => {
+    const tmp = document.createElement('div'); tmp.innerHTML = roleChip({ name: r.name || r.id, color: r.hex });
+    const chip = tmp.firstChild; chip.title = 'اضغط للإزالة'; chip.style.cursor = 'pointer';
+    chip.onclick = async () => {
+      if (!confirm('تشيل الرتبة "' + (r.name || r.id) + '" من رتب الدخول؟')) return;
+      await saveGate(curGate.roles.filter(x => x.id !== r.id), curGate.guildId, curGate.guildName);
+    };
+    el.appendChild(chip); el.appendChild(document.createTextNode(' '));
+  });
+  if (curGate.guildName) { const sp = document.createElement('span'); sp.className = 'muted'; sp.textContent = 'في ' + curGate.guildName; el.appendChild(sp); }
+}
+async function saveGate(roles, gid, gname){
+  try {
+    await call('/api/admin/settings', { gate: { guildId: gid, guildName: gname, roles: roles.map(r => ({ id: r.id, name: r.name, color: r.color })) } });
+    const s = await call('/api/admin/settings'); curGate = s.gate; renderCurRoles();
+    SFX.success(); toast('تم الحفظ', 'ok');
+    return true;
+  } catch (e) { if (e.message) toast(e.message, 'bad'); return false; }
+}
 async function loadSettings(){
   // webhook (everyone)
   try { const w = await call('/api/webhook'); $('whUrl').value = w.url || ''; } catch {}
@@ -2340,9 +2451,9 @@ async function loadSettings(){
       : '<div class="callout">دخول ديسكورد مو مفعّل للحين. لازم تضيف <code>DISCORD_CLIENT_ID</code> و <code>DISCORD_CLIENT_SECRET</code> في Railway، وتحط رابط الـ Redirect هذا في إعدادات تطبيقك في Discord Developer Portal:' +
         '<div class="copyline"><code id="cbUrl">' + esc(s.callback) + '</code><button class="btn ghost" id="cbCopy">نسخ</button></div></div>';
     const cb = $('cbCopy'); if (cb) cb.onclick = () => copyText(s.callback);
-    $('curRole').innerHTML = s.gate.roleId ? roleChip({ name: s.gate.roleName || s.gate.roleId, color: s.gate.roleHex }) + (s.gate.guildName ? ' <span class="muted">في ' + esc(s.gate.guildName) + '</span>' : '') : '<span class="muted">ما فيه رتبة، يعني دخول الأعضاء مقفل</span>';
+    curGate = s.gate; renderCurRoles();
     $('maxPer').value = s.maxPerMember;
-    $('gGid').value = s.gate.guildId || ''; $('gRid').value = s.gate.roleId || '';
+    $('gGid').value = s.gate.guildId || ''; $('gRid').value = '';
     $('gAcc').innerHTML = '<option value="">اختر حساب</option>' + accs.filter(a => a.status !== 'invalid token').map(a => '<option value="' + esc(a.id) + '">' + esc(a.username) + '</option>').join('');
     $('gGuild').innerHTML = '<option>السيرفر</option>'; $('gGuild').disabled = true; $('gRolesWrap').classList.add('hide');
   } catch {}
@@ -2367,12 +2478,18 @@ $('gGuild').onchange = async () => {
     roles.forEach(r => {
       const c = document.createElement('span'); c.className = 'rolechip';
       c.innerHTML = '<i style="background:' + esc(r.hex) + ';color:' + esc(r.hex) + '"></i><span>' + esc(r.name) + '</span>';
+      if (curGate.guildId === gid && curGate.roles.some(x => x.id === r.id)) c.classList.add('sel');
       c.onclick = async () => {
-        if (!confirm('تخلي الرتبة "' + r.name + '" هي المطلوبة للدخول؟')) return;
-        try {
-          await call('/api/admin/settings', { gate: { guildId: gid, guildName: gname, roleId: r.id, roleName: r.name, roleColor: r.color } });
-          SFX.success(); toast('تم حفظ الرتبة', 'ok'); loadSettings();
-        } catch (e) { if (e.message) toast(e.message, 'bad'); }
+        const same = curGate.guildId === gid;
+        const has = same && curGate.roles.some(x => x.id === r.id);
+        let list;
+        if (has) list = curGate.roles.filter(x => x.id !== r.id);
+        else if (same) list = curGate.roles.concat([{ id: r.id, name: r.name, color: r.color }]);
+        else {
+          if (curGate.roles.length && !confirm('الرتب الحالية من سيرفر ثاني، تبي تستبدلها بهذي؟')) return;
+          list = [{ id: r.id, name: r.name, color: r.color }];
+        }
+        if (await saveGate(list, gid, gname)) c.classList.toggle('sel', !has);
       };
       $('gRoles').appendChild(c);
     });
@@ -2382,12 +2499,15 @@ $('gGuild').onchange = async () => {
 $('gManual').onclick = async () => {
   const gid = $('gGid').value.trim(), rid = $('gRid').value.trim();
   if (!/^\\d{5,25}$/.test(gid) || !/^\\d{5,25}$/.test(rid)) return toast('الأرقام غير صحيحة', 'bad');
-  try { await call('/api/admin/settings', { gate: { guildId: gid, roleId: rid, roleName: 'رتبة ' + rid.slice(-4) } }); SFX.success(); toast('تم الحفظ', 'ok'); loadSettings(); }
-  catch (e) { if (e.message) toast(e.message, 'bad'); }
+  const same = curGate.guildId === gid;
+  if (same && curGate.roles.some(x => x.id === rid)) return toast('الرتبة مضافة من قبل');
+  if (!same && curGate.roles.length && !confirm('الرتب الحالية من سيرفر ثاني، تبي تستبدلها؟')) return;
+  const base = same ? curGate.roles : [];
+  if (await saveGate(base.concat([{ id: rid, name: 'رتبة ' + rid.slice(-4), color: 0 }]), gid, same ? curGate.guildName : '')) $('gRid').value = '';
 };
 $('gClear').onclick = async () => {
-  if (!confirm('تلغي الرتبة؟ ما راح يقدر أي عضو يدخل لين تحدد رتبة جديدة.')) return;
-  try { await call('/api/admin/settings', { gate: { guildId: '', roleId: '' } }); toast('تم الإلغاء'); loadSettings(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+  if (!confirm('تلغي كل الرتب؟ ما راح يقدر أي عضو يدخل لين تحدد رتب جديدة.')) return;
+  await saveGate([], '', '');
 };
 $('maxSave').onclick = async () => {
   try { await call('/api/admin/settings', { maxPerMember: $('maxPer').value }); SFX.success(); toast('تم الحفظ', 'ok'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
