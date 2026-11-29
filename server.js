@@ -702,12 +702,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && p === '/api/me') {
       return json(res, 200, isAdmin
-        ? { kind: 'admin', username: 'الأدمن', avatar: null, role: publicRole(), tz: TZ }
-        : { kind: 'member', username: me.username, avatar: me.avatar, role: publicRole(), limit: settings.maxPerMember, tz: TZ });
+        ? { kind: 'admin', who: 'admin:admin', username: 'الأدمن', avatar: null, role: publicRole(), tz: TZ }
+        : { kind: 'member', who: 'member:' + me.id, username: me.username, avatar: me.avatar, role: publicRole(), limit: settings.maxPerMember, tz: TZ });
     }
 
     if (req.method === 'GET' && p === '/api/accounts') {
-      return json(res, 200, { now: Date.now(), accounts: visible().map((a) => a.view(isAdmin)) });
+      return json(res, 200, { now: Date.now(), who: sess.kind + ':' + sess.id, accounts: visible().map((a) => a.view(isAdmin)) });
     }
 
     if (req.method === 'POST' && p === '/api/accounts') {
@@ -1833,6 +1833,7 @@ $('toDiscord').onclick = () => { SFX.click(); $('lgDiscord').classList.remove('h
 $('dBtn').onclick = () => SFX.open();
 
 function loginFx(){
+  announceLogin();
   SFX.roar();
   $('flash').classList.remove('go'); void $('flash').offsetWidth; $('flash').classList.add('go');
   emberBurst(innerWidth/2, innerHeight/2, 120);
@@ -1933,6 +1934,8 @@ function fmtDelay(d){ const f = UNIT_FORMS[d.u] || UNIT_FORMS.s; if (d.v === 1) 
 async function refresh(){
   try {
     const r = await call('/api/accounts');
+    // the browser shares one login across tabs: if another tab logged in as someone else, reload
+    if (ME && r.who && ME.who && r.who !== ME.who) { location.reload(); return false; }
     accs = r.accounts; fetchedAt = Date.now(); serverOff = r.now - fetchedAt;
     render(); return true;
   } catch { return false; }
@@ -2417,8 +2420,11 @@ async function copyText(t){
 }
 $('cpyBtn').onclick = () => copyText($('expOut').textContent);
 
-$('logout').onclick = async () => { SFX.click(); try { await call('/api/logout', {}); } catch {} showLogin(); };
+$('logout').onclick = async () => { SFX.click(); try { await call('/api/logout', {}); } catch {} announceLogin(); showLogin(); };
 $('sndBtn').onclick = () => { const m = SFX.toggle(); updSndBtn(); if (!m) { SFX.click(); toast('الصوت شغال'); } else toast('الصوت مقفل'); };
+
+function announceLogin(){ try { localStorage.setItem('draco_login', String(Date.now())); } catch {} }
+addEventListener('storage', (e) => { if (e.key === 'draco_login') location.reload(); });
 
 /* ================= BOOT ================= */
 async function boot(afterLogin){
