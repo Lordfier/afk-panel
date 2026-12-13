@@ -41,13 +41,13 @@ const UNIT_AR = { s: 'ثانية', m: 'دقيقة', h: 'ساعة', d: 'يوم' }
 function normDelay(d) {
   const u = d && UNIT_MS[d.u] ? d.u : 's';
   let v = Math.floor(Number(d && d.v));
-  if (!Number.isFinite(v) || v < 1) v = 5;
+  if (!Number.isFinite(v) || v < 1) v = 1;
   let ms = v * UNIT_MS[u];
-  if (ms < 5000) { ms = 5000; v = Math.ceil(5000 / UNIT_MS[u]); }
+  if (ms < 1000) { ms = 1000; v = Math.ceil(1000 / UNIT_MS[u]); }
   if (ms > 62 * 86400000) v = Math.floor(62 * 86400000 / UNIT_MS[u]);
   return { v, u };
 }
-const delayMs = (d) => { const n = normDelay(d); return Math.max(5000, n.v * UNIT_MS[n.u]); };
+const delayMs = (d) => { const n = normDelay(d); return Math.max(1000, n.v * UNIT_MS[n.u]); };
 const UNIT_FORMS = { s: ['ثانية', 'ثانيتين', 'ثواني'], m: ['دقيقة', 'دقيقتين', 'دقائق'], h: ['ساعة', 'ساعتين', 'ساعات'], d: ['يوم', 'يومين', 'أيام'] };
 const fmtDelay = (d) => {
   const n = normDelay(d), f = UNIT_FORMS[n.u];
@@ -65,6 +65,7 @@ let accounts = [];
 let members = [];   // {id, username, avatar, passHash, salt, webhook, createdAt, lastLogin, oauth:{access, refresh, exp}, lastCheck}
 const THEMES = ['falcon', 'draco', 'vamp'];
 let settings = { gate: { guildId: '', guildName: '', roles: [] }, maxPerMember: 5, webhook: '', theme: 'falcon', admin: null, bans: [] };
+const TAD_MS = 400 * 86400; // long-lived trusted-device cookie, seconds
 let events = [];
 
 let saveTimer = null;
@@ -149,7 +150,7 @@ class Account {
     this.rejoinDelay = normDelay(cfg.rejoinDelay || { v: 5, u: 's' });
     this.rejoinAt = Number(cfg.rejoinAt) || 0;
     this.yieldToMe = cfg.yieldToMe !== false;
-    this.yielded = false; this.sessionId = null; this._yt = null;
+    this.yielded = false; this.sessionId = null; this.ownVoiceSession = null; this._yt = null;
     this.status = 'idle';
     this.inVoice = false;
     this.voiceSince = null; this._lt = 0; this._announced = false; this._leftAt = 0; this._schedIn = undefined;
@@ -274,7 +275,9 @@ class Account {
         const r = await fetch(API + '/guilds/' + this.target.guildId + '/voice-states/@me', { headers: { Authorization: this.token } });
         if (r.ok) {
           const j = await r.json();
-          if (j && j.channel_id && j.session_id && j.session_id !== this.sessionId) { this.setYield(true, 'ready'); return; }
+          // any active voice state here can't be ours yet (we just connected fresh) unless it's already our target
+          if (j && j.channel_id && j.channel_id !== this.target.channelId) { this.setYield(true, 'ready'); return; }
+          if (j && j.channel_id === this.target.channelId) this.ownVoiceSession = j.session_id || null;
         }
       } catch {}
     }
@@ -290,7 +293,7 @@ class Account {
       save();
     } else {
       log(this, 'back', 'طلعت من الروم، البوت راجع لرومه');
-      if (this.running) this._yt = setTimeout(() => { if (this.running && !this.yielded && !this.inVoice && this.status === 'connected') this.joinVoice(); }, 1500);
+      if (this.running) this._yt = setTimeout(() => { if (this.running && !this.yielded && !this.inVoice && this.status === 'connected') this.joinVoice(); }, 1000);
     }
   }
   async verifyYield() {
@@ -306,18 +309,17 @@ class Account {
       this.userId = p.d.user.id;
       this.username = p.d.user.username;
       this.sessionId = p.d.session_id || null;
+      this.ownVoiceSession = null;
       this.status = 'connected';
       this.yielded = false;
       this.readyJoin();
     } else if (p.t === 'VOICE_STATE_UPDATE' && p.d.user_id === this.userId && this.target) {
       const ch = p.d.channel_id;
-      const foreign = !!(this.yieldToMe && p.d.session_id && this.sessionId && p.d.session_id !== this.sessionId);
-      if (foreign) {
-        if (!this.running) return;
-        if (ch) this.setYield(true); else if (this.yielded) this.setYield(false);
-        return;
-      }
+      // a voice state carries its own per-connection session id (unrelated to the gateway session id).
+      // whatever session we last saw sitting in OUR target channel is "ours"; anything else is a foreign client on the same account.
+      const isOurs = !!(this.ownVoiceSession && p.d.session_id === this.ownVoiceSession);
       if (ch === this.target.channelId) {
+        this.ownVoiceSession = p.d.session_id || this.ownVoiceSession;
         if (this.yielded) { this.yielded = false; }
         if (!this.inVoice) {
           const quick = this._announced && this._leftAt && Date.now() - this._leftAt < 90000;
@@ -326,6 +328,11 @@ class Account {
           else if (!quick) log(this, 'rejoin', 'رجع للروم بعد انقطاع');
           this._announced = true;
         }
+      } else if (this.yieldToMe && !isOurs) {
+        // the account's one real voice slot was taken over by another client (the owner): we're not there anymore either way
+        this.setInVoice(false);
+        if (!this.running) return;
+        if (ch) this.setYield(true); else if (this.yielded) this.setYield(false);
       } else {
         const wasIn = this.inVoice;
         this.setInVoice(false);
@@ -416,6 +423,7 @@ function load() {
   }
   delete settings.gate.roleId; delete settings.gate.roleName; delete settings.gate.roleColor;
   if (!Array.isArray(settings.bans)) settings.bans = [];
+  if (settings.admin && !Array.isArray(settings.admin.trustedDevices)) settings.admin.trustedDevices = [];
   if (!THEMES.includes(settings.theme)) settings.theme = 'falcon';
   if (process.env.ADMIN_RESET === '1' && settings.admin) { settings.admin = null; console.warn('ADMIN_RESET=1: stored admin password cleared. Remove this variable now.'); }
   events = Array.isArray(st.events) ? st.events : [];
@@ -445,7 +453,7 @@ setInterval(() => {
     else { a.status = 'connecting'; setTimeout(() => { if (a.running) a.connect(); }, (k++) * 6000); }
     save();
   }
-}, 3000);
+}, 1000);
 
 // safety net: while yielded, re-check the owner's real voice state now and then
 setInterval(() => { accounts.forEach((a) => { if (a.yielded) a.verifyYield(); }); }, 45000);
@@ -734,14 +742,37 @@ const server = http.createServer(async (req, res) => {
         return json(res, 401, { error: 'كلمة السر غلط (باقي ' + Math.max(0, 5 - lb.n) + ' محاولات)' });
       }
       lb.n = 0;
+      const devRe = /^[a-f0-9]{32,64}$/;
+      const deviceId = devRe.test(ckz.tad || '') ? ckz.tad : crypto.randomBytes(24).toString('hex');
+      settings.admin = settings.admin || {};
+      if (!Array.isArray(settings.admin.trustedDevices)) settings.admin.trustedDevices = [];
+      const td = settings.admin.trustedDevices;
+      const firstEver = td.length === 0;
+      const trusted = firstEver || td.some((d) => d.id === deviceId);
+      const tadCookie = ck('tad', deviceId, TAD_MS);
+      if (trusted) {
+        if (firstEver) td.push({ id: deviceId, label: 'أول جهاز', addedAt: Date.now() });
+        const sid = newSid();
+        sessions.set(sid, { kind: 'admin', id: 'admin', exp: Date.now() + SESSION_MS, device: deviceId });
+        log(null, 'info', 'دخول الأدمن من IP ' + clientIp(req), { name: 'الأدمن', webhook: true });
+        save();
+        return json(res, 200, { ok: true }, { 'Set-Cookie': [ck('sid', sid, SESSION_MS / 1000), tadCookie] });
+      }
       const sid = newSid();
-      sessions.set(sid, { kind: 'admin', id: 'admin', exp: Date.now() + SESSION_MS });
-      log(null, 'info', 'دخول الأدمن من IP ' + clientIp(req), { name: 'الأدمن', webhook: true });
-      return json(res, 200, { ok: true }, { 'Set-Cookie': ck('sid', sid, SESSION_MS / 1000) });
+      const reqId = crypto.randomBytes(8).toString('hex');
+      sessions.set(sid, { kind: 'admin_pending', id: 'admin', exp: Date.now() + 10 * 60000, device: deviceId, reqId, ip: clientIp(req), at: Date.now() });
+      log(null, 'info', 'محاولة دخول أدمن من جهاز غير معروف (IP ' + clientIp(req) + ')، بانتظار موافقة جهاز موثوق', { name: '🚨 تنبيه أمان', webhook: true });
+      return json(res, 200, { pending: true }, { 'Set-Cookie': [ck('sid', sid, 10 * 60), tadCookie] });
     }
 
     if (!p.startsWith('/api/')) { res.writeHead(404); return res.end(); }
     if (!sess) return json(res, 401, { error: 'unauthorized' });
+
+    if (sess.kind === 'admin_pending') {
+      if (req.method === 'GET' && p === '/api/me') return json(res, 200, { kind: 'pending', at: sess.at });
+      if (req.method === 'POST' && p === '/api/logout') { sessions.delete(ckz.sid); return json(res, 200, { ok: true }, { 'Set-Cookie': ck('sid', '', 0) }); }
+      return json(res, 401, { error: 'بانتظار موافقة جهاز أدمن موثوق' });
+    }
 
     const isAdmin = sess.kind === 'admin';
     const me = isAdmin ? null : members.find((x) => x.id === sess.id);
@@ -948,6 +979,45 @@ const server = http.createServer(async (req, res) => {
           log(null, 'info', 'تم حذف العضو وحساباته (' + own.length + ')', { name: m.username, webhook: false });
           save(); return json(res, 200, { ok: true });
         }
+      }
+      if (req.method === 'GET' && p === '/api/admin/logins') {
+        const list = [];
+        for (const s2 of sessions.values()) if (s2.kind === 'admin_pending' && s2.exp > Date.now()) list.push({ reqId: s2.reqId, ip: s2.ip, at: s2.at });
+        return json(res, 200, list.sort((x, y) => y.at - x.at));
+      }
+      const lm = p.match(/^\/api\/admin\/logins\/([a-f0-9]{16})$/);
+      if (lm) {
+        let found = null, foundSid = null;
+        for (const [sid2, s2] of sessions) if (s2.kind === 'admin_pending' && s2.reqId === lm[1]) { found = s2; foundSid = sid2; break; }
+        if (!found) return json(res, 404, { error: 'انتهت صلاحية الطلب' });
+        if (req.method === 'POST') {
+          found.kind = 'admin'; found.exp = Date.now() + SESSION_MS; delete found.reqId;
+          settings.admin = settings.admin || {}; if (!Array.isArray(settings.admin.trustedDevices)) settings.admin.trustedDevices = [];
+          if (!settings.admin.trustedDevices.some((d) => d.id === found.device)) settings.admin.trustedDevices.push({ id: found.device, label: 'جهاز من IP ' + found.ip, addedAt: Date.now() });
+          log(null, 'info', 'تمت الموافقة على جهاز أدمن جديد (IP ' + found.ip + ')', { name: 'الأدمن', webhook: true });
+          save();
+          return json(res, 200, { ok: true });
+        }
+        if (req.method === 'DELETE') {
+          sessions.delete(foundSid);
+          log(null, 'info', 'تم رفض محاولة دخول أدمن من جهاز غير معروف', { name: 'الأدمن', webhook: false });
+          return json(res, 200, { ok: true });
+        }
+      }
+      if (req.method === 'GET' && p === '/api/admin/devices') {
+        settings.admin = settings.admin || {};
+        return json(res, 200, (settings.admin.trustedDevices || []).map((d) => ({ id: d.id.slice(0, 10), full: d.id, label: d.label, addedAt: d.addedAt, thisOne: d.id === sess.device })));
+      }
+      const dm = p.match(/^\/api\/admin\/devices\/([a-f0-9]{32,64})$/);
+      if (dm && req.method === 'DELETE') {
+        if (!settings.admin || !settings.admin.trustedDevices) return json(res, 404, { error: 'not found' });
+        const n = settings.admin.trustedDevices.length;
+        settings.admin.trustedDevices = settings.admin.trustedDevices.filter((d) => d.id !== dm[1]);
+        if (settings.admin.trustedDevices.length === n) return json(res, 404, { error: 'not found' });
+        for (const [sid2, s2] of sessions) if (s2.kind === 'admin' && s2.device === dm[1]) sessions.delete(sid2);
+        log(null, 'info', 'تم إلغاء الثقة بجهاز أدمن', { name: 'الأدمن', webhook: true });
+        save();
+        return json(res, 200, { ok: true });
       }
       const bm = p.match(/^\/api\/admin\/bans(?:\/(\d+))?$/);
       if (bm) {
@@ -1529,6 +1599,13 @@ const PAGE = `<!doctype html>
   .tab.adm.act{box-shadow:0 4px 18px rgba(var(--acc-rgb),.4)}
   .st.yield{color:#7dc0ff}
   @media(max-width:520px){.thms{gap:6px}.thm{padding:10px 4px}.thm svg{width:42px;height:42px}}
+
+  /* ================= ADMIN LOGIN SECURITY UI ================= */
+  #lgPending .eye{width:90px;height:90px;margin:0 auto 10px;filter:drop-shadow(0 0 20px rgba(var(--glow-rgb),.55))}
+  #lgPending .eye.spin{animation:spin 2.4s linear infinite}
+  #loginsRows .row,#devRows .row{align-items:center}
+  .pendbadge{display:inline-block;background:rgba(var(--acc-rgb),.18);color:var(--gold2);font-size:11px;padding:2px 8px;border-radius:99px;margin-inline-start:6px}
+  .thisdev{color:var(--ok);font-size:11px;margin-inline-start:6px}
 </style>
 </head>
 <body>
@@ -1591,7 +1668,7 @@ const PAGE = `<!doctype html>
       <div id="lgDiscord" class="hide">
         <a id="dBtn" href="/auth/discord" class="btn w100 dbtn">دخول بحساب ديسكورد</a>
         <div class="needrole"><span>الدخول للي عندهم رتبة</span><span id="lgRole"></span></div>
-        <button class="linkbtn" id="toAdmin">دخول الأدمن</button>
+        <button class="linkbtn hide" id="toAdmin">دخول الأدمن</button>
       </div>
       <div id="lgAdmin">
         <div class="ptitle"><i></i>دخول الأدمن</div>
@@ -1618,6 +1695,13 @@ const PAGE = `<!doctype html>
       <div class="note" id="dnText"></div>
       <div class="needrole"><span id="dnRole"></span></div>
       <a href="/" class="btn ghost w100 mt" style="text-decoration:none">رجوع</a>
+    </div>
+    <!-- waiting for a trusted admin device to approve this login -->
+    <div id="lgPending" class="hide">
+      <svg class="eye spin" viewBox="0 0 100 100"></svg>
+      <h3>بانتظار الموافقة</h3>
+      <div class="note">هذا جهاز جديد ما سجل منه أدمن قبل كذا. لازم أدمن داخل من جهاز موثوق يوافق على هذا الدخول من تبويب الأدمن. الصفحة بتدخل لحالها أول ما توافق.</div>
+      <button class="linkbtn mt" id="pendCancel">إلغاء</button>
     </div>
   </div>
 </div>
@@ -1756,6 +1840,15 @@ const PAGE = `<!doctype html>
         <button class="btn danger mt" id="banAdd">حظر</button>
         <div class="rows mt" id="banRows"></div>
       </div>
+      <div class="panel wide" id="loginsPanel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>طلبات دخول أدمن قيد الموافقة<small id="loginsCount"></small></div>
+        <div class="note">واجهة دخول الأدمن مخفية عن الأعضاء، وأي جهاز ما سجل منه أدمن قبل كذا لازم يوافق عليه جهاز موثوق من هنا قبل ما يدخل.</div>
+        <div class="rows mt" id="loginsRows"></div>
+      </div>
+      <div class="panel wide" id="devicesPanel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>أجهزة الأدمن الموثوقة<small id="devCount"></small></div>
+        <div class="rows mt" id="devRows"></div>
+      </div>
       <div class="panel"><span class="crn a"></span><span class="crn b"></span>
         <div class="ptitle"><i></i>كلمة سر الأدمن</div>
         <div id="weakWarn"></div>
@@ -1831,6 +1924,7 @@ const PAGE = `<!doctype html>
         <label class="lb">يرجع بعد</label>
         <div class="two"><input type="number" id="aDv" min="1" max="99999"><select id="aDu"><option value="s">ثواني</option><option value="m">دقائق</option><option value="h">ساعات</option><option value="d">أيام</option></select></div>
         <div class="chips" id="aPresets">
+          <button class="chip" data-v="1" data-u="s">ثانية</button>
           <button class="chip" data-v="5" data-u="s">5 ثواني</button>
           <button class="chip" data-v="1" data-u="m">دقيقة</button>
           <button class="chip" data-v="10" data-u="m">10 دقائق</button>
@@ -1839,7 +1933,7 @@ const PAGE = `<!doctype html>
           <button class="chip" data-v="7" data-u="d">أسبوع</button>
           <button class="chip" data-v="30" data-u="d">شهر</button>
         </div>
-        <div class="hint">أقل شي 5 ثواني وأكثر شي 62 يوم. إذا كانت المدة أكثر من دقيقتين يفصل الحساب أثناء الانتظار، عشان يوفر من رصيد الاستضافة.</div>
+        <div class="hint">أقل شي ثانية وأكثر شي 62 يوم. إذا كانت المدة أكثر من دقيقتين يفصل الحساب أثناء الانتظار، عشان يوفر من رصيد الاستضافة.</div>
       </div>
 
       <div class="ptitle" style="margin-top:22px"><i></i>الحالة</div>
@@ -2258,8 +2352,19 @@ const prev = {};
 
 /* ================= LOGIN ================= */
 function lgShow(which){
-  ['lgMain','lgPass','lgDenied'].forEach(id => $(id).classList.toggle('hide', id !== which));
+  ['lgMain','lgPass','lgDenied','lgPending'].forEach(id => $(id).classList.toggle('hide', id !== which));
 }
+let adminUnlocked = false;
+function unlockAdminLink(){
+  adminUnlocked = true;
+  if (!$('lgDiscord').classList.contains('hide')) $('toAdmin').classList.remove('hide');
+}
+(function(){
+  if (/[?&]admin(=1)?(&|$)/.test(location.search)) unlockAdminLink();
+  let t = 0;
+  document.querySelector('#lgMain .eye').addEventListener('pointerdown', () => { t = setTimeout(unlockAdminLink, 1400); });
+  ['pointerup', 'pointerleave'].forEach(ev => document.querySelector('#lgMain .eye').addEventListener(ev, () => clearTimeout(t)));
+})();
 async function showLogin(){
   authed = false; ME = null;
   $('app').classList.add('hide'); $('login').classList.remove('hide');
@@ -2269,6 +2374,7 @@ async function showLogin(){
   if (pub.discordLogin) {
     $('lgDiscord').classList.remove('hide'); $('lgAdmin').classList.add('hide'); $('toDiscord').classList.remove('hide');
     $('lgRole').innerHTML = roleChips(pub.roles);
+    $('toAdmin').classList.toggle('hide', !adminUnlocked);
   } else {
     $('lgDiscord').classList.add('hide'); $('lgAdmin').classList.remove('hide'); $('toDiscord').classList.add('hide');
     setTimeout(() => $('pw').focus(), 60);
@@ -2288,9 +2394,23 @@ function loginFx(){
 }
 function shake(){ const p = document.querySelector('#login .panel'); p.classList.remove('shake'); void p.offsetWidth; p.classList.add('shake'); }
 
+let pendPoll = null;
+function stopPendPoll(){ clearInterval(pendPoll); pendPoll = null; }
+function showPendingAdmin(){
+  $('app').classList.add('hide'); $('login').classList.remove('hide'); lgShow('lgPending');
+  stopPendPoll();
+  pendPoll = setInterval(async () => {
+    try { const me = await call('/api/me'); if (me.kind === 'admin') { stopPendPoll(); loginFx(); } }
+    catch { stopPendPoll(); toast('انتهت المهلة، سجل دخول من جديد', 'bad'); showLogin(); }
+  }, 3000);
+}
+$('pendCancel').onclick = async () => { stopPendPoll(); try { await call('/api/logout', {}); } catch {} showLogin(); };
 $('loginBtn').onclick = async () => {
   SFX.unlock(); const btn = $('loginBtn'); btn.disabled = true;
-  try { await call('/api/login', { password: $('pw').value }); $('pw').value = ''; loginFx(); }
+  try {
+    const r = await call('/api/login', { password: $('pw').value }); $('pw').value = '';
+    if (r && r.pending) showPendingAdmin(); else loginFx();
+  }
   catch (e) { SFX.error(); shake(); if (e.message) toast(e.message, 'bad'); }
   btn.disabled = false;
 };
@@ -2854,9 +2974,50 @@ async function addRole(gid, gname, r){
   else g.roles = g.roles.concat([r]);
   try { await saveGate(g, 'تم تحديث الرتب'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
 }
+let admPoll = null;
+async function loadLogins(){
+  try {
+    const list = await call('/api/admin/logins');
+    $('loginsCount').textContent = list.length ? list.length + ' طلب' : '';
+    $('loginsPanel').classList.toggle('hide', !list.length);
+    $('loginsRows').innerHTML = '';
+    list.forEach((r, i) => {
+      const row = document.createElement('div'); row.className = 'row'; row.style.setProperty('--i', i);
+      row.innerHTML = '<div class="tx"><b>جهاز غير معروف</b><span class="pendbadge">بانتظار الموافقة</span><div class="muted">IP: ' + esc(r.ip) + ' · ' + esc(when(r.at)) + '</div></div>' +
+        '<div class="acts"><button class="btn gold ap">موافقة</button><button class="btn danger dn">رفض</button></div>';
+      row.querySelector('.ap').onclick = async () => {
+        if (!confirm('توافق على دخول أدمن من هذا الجهاز؟ بيصير جهاز موثوق بعدها.')) return;
+        try { await call('/api/admin/logins/' + r.reqId, {}); SFX.success(); toast('تمت الموافقة', 'ok'); loadLogins(); loadDevices(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+      };
+      row.querySelector('.dn').onclick = async () => {
+        try { await call('/api/admin/logins/' + r.reqId, {}, 'DELETE'); toast('تم الرفض'); loadLogins(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+      };
+      $('loginsRows').appendChild(row);
+    });
+  } catch {}
+}
+async function loadDevices(){
+  try {
+    const list = await call('/api/admin/devices');
+    $('devCount').textContent = list.length + ' جهاز';
+    $('devRows').innerHTML = list.length ? '' : '<div class="empty">ما فيه أجهزة موثوقة بعد</div>';
+    list.forEach((d, i) => {
+      const row = document.createElement('div'); row.className = 'row'; row.style.setProperty('--i', i);
+      row.innerHTML = '<div class="tx"><b>' + esc(d.label || d.id) + '</b>' + (d.thisOne ? '<span class="thisdev">هذا جهازك الحين</span>' : '') +
+        '<div class="muted">أُضيف ' + esc(when(d.addedAt)) + '</div></div><div class="acts"><button class="btn danger rm"' + (d.thisOne ? ' disabled' : '') + '>إلغاء الثقة</button></div>';
+      const btn = row.querySelector('.rm');
+      if (!d.thisOne) btn.onclick = async () => {
+        if (!confirm('تلغي الثقة بهذا الجهاز؟ أي جلسة أدمن شغالة عليه تنطرد فوراً.')) return;
+        try { await call('/api/admin/devices/' + d.full, {}, 'DELETE'); SFX.click(); toast('تم الإلغاء'); loadDevices(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+      };
+      $('devRows').appendChild(row);
+    });
+  } catch {}
+}
 async function loadAdmin(){
   if (!ME || ME.kind !== 'admin') return;
-  loadMembers();
+  loadMembers(); loadLogins(); loadDevices();
+  if (!admPoll) admPoll = setInterval(() => { if (view === 'adm') loadLogins(); }, 8000);
   try {
     const s = await call('/api/admin/settings');
     gate = { guildId: s.gate.guildId, guildName: s.gate.guildName, roles: s.gate.roles };
@@ -2961,6 +3122,7 @@ addEventListener('storage', (e) => { if (e.key === 'draco_login') location.reloa
 /* ================= BOOT ================= */
 async function boot(afterLogin){
   try { ME = await call('/api/me'); } catch { return false; }
+  if (ME.kind === 'pending') { showPendingAdmin(); return false; }
   showApp();
   if (afterLogin) setView('acc');
   await refresh();
@@ -2979,6 +3141,7 @@ async function boot(afterLogin){
   await minSplash;
   if (mode === 'pass') showPassStep();
   else if (mode === 'denied') showDenied(qs.get('denied'));
+  else if (ok && ME && ME.kind === 'pending') { showPendingAdmin(); }
   else if (ok) { showApp(); await refresh(); document.addEventListener('pointerdown', () => SFX.ambient(), { once: true }); }
   else {
     await showLogin();
