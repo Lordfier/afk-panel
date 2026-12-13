@@ -1,4 +1,4 @@
-// DRACO - Discord AFK Voice Panel (multi account, clan members, multi-role gate, bans)
+// FALCON - Discord AFK Voice Panel (multi account, clan members, role gate)
 // Node.js 22+ (built-in fetch & WebSocket) - no dependencies
 const http = require('http');
 const crypto = require('crypto');
@@ -11,8 +11,8 @@ if (!SITE_PASSWORD) {
   console.error('ERROR: set SITE_PASSWORD environment variable');
   process.exit(1);
 }
-const WEAK_ADMIN_PASS = SITE_PASSWORD.length < 12;
-if (WEAK_ADMIN_PASS) console.warn('WARNING: SITE_PASSWORD is short. Use 12+ characters.');
+const weakAdmin = () => !(settings.admin && settings.admin.hash) && SITE_PASSWORD.length < 12;
+if (SITE_PASSWORD.length < 12) console.warn('WARNING: SITE_PASSWORD is short. Change the admin password from the Admin tab.');
 const DATA_DIR = process.env.DATA_DIR || __dirname;
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
@@ -63,7 +63,8 @@ function inWindow(min, start, end) {
 // ---------------- state ----------------
 let accounts = [];
 let members = [];   // {id, username, avatar, passHash, salt, webhook, createdAt, lastLogin, oauth:{access, refresh, exp}, lastCheck}
-let settings = { gate: { guildId: '', guildName: '', roles: [] }, maxPerMember: 5, webhook: '', bans: [] };
+const THEMES = ['falcon', 'draco', 'vamp'];
+let settings = { gate: { guildId: '', guildName: '', roles: [] }, maxPerMember: 5, webhook: '', theme: 'falcon', admin: null, bans: [] };
 let events = [];
 
 let saveTimer = null;
@@ -90,7 +91,7 @@ async function pump() {
     try {
       const r = await fetch(url, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'DRACO', embeds: [embed] }),
+        body: JSON.stringify({ username: 'FALCON', embeds: [embed] }),
       });
       if (r.status === 429) { const j = await r.json().catch(() => ({})); await sleep((j.retry_after || 2) * 1000); }
     } catch {}
@@ -100,8 +101,8 @@ async function pump() {
 }
 
 // ---------------- event log ----------------
-const EV_COLOR = { join: 0x46e08f, kick: 0xff4040, token: 0xff4040, moved: 0xffb020, sched: 0xe8b45a, role: 0xee5a24, info: 0xa8907c, rejoin: 0x46e08f };
-const EV_TITLE = { join: '🟢 دخل الروم', kick: '🔴 انطرد / فصل من الروم', token: '⛔ التوكن غير صالح', moved: '🟠 انسحب لروم ثاني', sched: '⏰ الجدولة', role: '🛡️ الرتبة', info: 'ℹ️', rejoin: '🔁 رجع للروم' };
+const EV_COLOR = { join: 0x46e08f, kick: 0xff4040, token: 0xff4040, moved: 0xffb020, sched: 0xe8b45a, role: 0xee5a24, info: 0xa8907c, rejoin: 0x46e08f, yield: 0x5aa9ff, back: 0x46e08f };
+const EV_TITLE = { join: '🟢 دخل الروم', kick: '🔴 انطرد / فصل من الروم', token: '⛔ التوكن غير صالح', moved: '🟠 انسحب لروم ثاني', sched: '⏰ الجدولة', role: '🛡️ الرتبة', info: 'ℹ️', rejoin: '🔁 رجع للروم', yield: '🤝 البوت وقف عشانك', back: '↩️ البوت رجع لرومه' };
 function log(acc, type, text, opts = {}) {
   const e = {
     t: Date.now(), type, text,
@@ -117,7 +118,7 @@ function log(acc, type, text, opts = {}) {
     description: (e.name ? '**' + e.name + '**\n' : '') + text,
     color: EV_COLOR[type] || 0xe8b45a,
     timestamp: new Date(e.t).toISOString(),
-    footer: { text: 'DRACO' },
+    footer: { text: 'FALCON' },
   };
   if (settings.webhook) webhook(settings.webhook, embed);
   if (e.owner !== 'admin') {
@@ -147,6 +148,8 @@ class Account {
     this.stats = cfg.stats || { totalMs: 0, dayKey: '', dayMs: 0 };
     this.rejoinDelay = normDelay(cfg.rejoinDelay || { v: 5, u: 's' });
     this.rejoinAt = Number(cfg.rejoinAt) || 0;
+    this.yieldToMe = cfg.yieldToMe !== false;
+    this.yielded = false; this.sessionId = null; this._yt = null;
     this.status = 'idle';
     this.inVoice = false;
     this.voiceSince = null; this._lt = 0; this._announced = false; this._leftAt = 0; this._schedIn = undefined;
@@ -159,7 +162,7 @@ class Account {
       id: this.id, token: this.token, owner: this.owner, username: this.username, avatar: this.avatar, userId: this.userId,
       target: this.target, mute: this.mute, deaf: this.deaf, autoRejoin: this.autoRejoin, running: this.running,
       presence: this.presence, customText: this.customText, customEmoji: this.customEmoji,
-      schedule: this.schedule, stats: this.stats, rejoinDelay: this.rejoinDelay, rejoinAt: this.rejoinAt,
+      schedule: this.schedule, stats: this.stats, rejoinDelay: this.rejoinDelay, rejoinAt: this.rejoinAt, yieldToMe: this.yieldToMe,
     };
   }
 
@@ -173,7 +176,7 @@ class Account {
       presence: this.presence, customText: this.customText, customEmoji: this.customEmoji, schedule: this.schedule,
       rejoinDelay: this.rejoinDelay, rejoinAt: this.running ? this.rejoinAt : 0,
       stats: { totalMs: this.stats.totalMs, dayMs: this.stats.dayKey === today ? this.stats.dayMs : 0, since: this.voiceSince },
-      owner: this.owner,
+      owner: this.owner, yieldToMe: this.yieldToMe, yielded: this.running && this.yielded,
     };
     if (withOwner) {
       const m = this.owner === 'admin' ? null : members.find((x) => x.id === this.owner);
@@ -235,7 +238,7 @@ class Account {
   }
 
   start() {
-    this.running = true; this._announced = false; this.rejoinAt = 0;
+    this.running = true; this._announced = false; this.rejoinAt = 0; this.yielded = false;
     if (this.status === 'left' || this.status === 'waiting') this.status = 'idle';
     if (this.ws && this.ws.readyState === 1 && this.status === 'connected') this.joinVoice();
     else this.connect();
@@ -243,7 +246,7 @@ class Account {
   }
 
   stop() {
-    this.running = false; this.rejoinAt = 0;
+    this.running = false; this.rejoinAt = 0; this.yielded = false; clearTimeout(this._yt);
     if (this.target) this.send(4, { guild_id: this.target.guildId, channel_id: null, self_mute: false, self_deaf: false });
     this.setInVoice(false);
     setTimeout(() => { if (!this.running) { this.closeSocket(); if (this.status !== 'invalid token') this.status = 'idle'; } }, 1000);
@@ -252,6 +255,7 @@ class Account {
 
   // wait the configured delay, then go back to the room
   scheduleRejoin() {
+    if (this.yielded) return;
     const ms = delayMs(this.rejoinDelay);
     this.rejoinAt = Date.now() + ms;
     if (ms > 120000) {
@@ -260,6 +264,89 @@ class Account {
       setTimeout(() => { if (this.running && this.status === 'waiting') this.closeSocket(); }, 500);
     }
     save();
+  }
+
+  // ---- yield to the owner: if the owner joins any voice room from their own client, step aside ----
+  async readyJoin() {
+    if (this.rejoinAt > Date.now()) return;
+    if (this.yieldToMe && this.target && isId(this.target.guildId)) {
+      try {
+        const r = await fetch(API + '/guilds/' + this.target.guildId + '/voice-states/@me', { headers: { Authorization: this.token } });
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.channel_id && j.session_id && j.session_id !== this.sessionId) { this.setYield(true, 'ready'); return; }
+        }
+      } catch {}
+    }
+    if (this.running && !this.yielded) this.joinVoice();
+  }
+  setYield(on, why) {
+    if (on === this.yielded) return;
+    this.yielded = on;
+    clearTimeout(this._yt);
+    if (on) {
+      this.rejoinAt = 0;
+      log(this, 'yield', 'دخلت روم بنفسك، فالبوت وقف وما راح يزاحمك');
+      save();
+    } else {
+      log(this, 'back', 'طلعت من الروم، البوت راجع لرومه');
+      if (this.running) this._yt = setTimeout(() => { if (this.running && !this.yielded && !this.inVoice && this.status === 'connected') this.joinVoice(); }, 1500);
+    }
+  }
+  async verifyYield() {
+    if (!this.yielded || !this.running || this.status !== 'connected' || !this.target) return;
+    try {
+      const r = await fetch(API + '/guilds/' + this.target.guildId + '/voice-states/@me', { headers: { Authorization: this.token } });
+      if (r.status === 404) return this.setYield(false);
+      if (r.ok) { const j = await r.json(); if (!j || !j.channel_id) this.setYield(false); }
+    } catch {}
+  }
+  handleDispatch(p) {
+    if (p.t === 'READY') {
+      this.userId = p.d.user.id;
+      this.username = p.d.user.username;
+      this.sessionId = p.d.session_id || null;
+      this.status = 'connected';
+      this.yielded = false;
+      this.readyJoin();
+    } else if (p.t === 'VOICE_STATE_UPDATE' && p.d.user_id === this.userId && this.target) {
+      const ch = p.d.channel_id;
+      const foreign = !!(this.yieldToMe && p.d.session_id && this.sessionId && p.d.session_id !== this.sessionId);
+      if (foreign) {
+        if (!this.running) return;
+        if (ch) this.setYield(true); else if (this.yielded) this.setYield(false);
+        return;
+      }
+      if (ch === this.target.channelId) {
+        if (this.yielded) { this.yielded = false; }
+        if (!this.inVoice) {
+          const quick = this._announced && this._leftAt && Date.now() - this._leftAt < 90000;
+          this.setInVoice(true);
+          if (!this._announced) log(this, 'join', 'دخل ' + (this.target.channelName || 'الروم') + (this.target.guildName ? ' في ' + this.target.guildName : ''));
+          else if (!quick) log(this, 'rejoin', 'رجع للروم بعد انقطاع');
+          this._announced = true;
+        }
+      } else {
+        const wasIn = this.inVoice;
+        this.setInVoice(false);
+        if (!this.running) return;
+        if (this.yielded) return;
+        if (this.rejoinAt > Date.now()) return; // already waiting
+        if (ch) {
+          if (wasIn) log(this, 'moved', 'أحد سحبه لروم ثاني' + (this.autoRejoin ? '، بيرجع لرومه بعد ' + fmtDelay(this.rejoinDelay) : ''));
+          if (this.autoRejoin) this.scheduleRejoin();
+        } else {
+          if (this.autoRejoin) {
+            if (wasIn) log(this, 'kick', 'انطرد أو انفصل من الروم، بيرجع بعد ' + fmtDelay(this.rejoinDelay));
+            this.scheduleRejoin();
+          } else {
+            log(this, 'kick', 'انطرد من الروم، والرجوع التلقائي مقفل فتوقف');
+            this.running = false; this.status = 'left'; save();
+            setTimeout(() => { if (!this.running) this.closeSocket(); }, 500);
+          }
+        }
+      }
+    }
   }
 
   connect() {
@@ -284,41 +371,7 @@ class Account {
       } else if (p.op === 7 || p.op === 9) {
         try { ws.close(); } catch {}
       } else if (p.op === 0) {
-        if (p.t === 'READY') {
-          this.userId = p.d.user.id;
-          this.username = p.d.user.username;
-          this.status = 'connected';
-          if (!(this.rejoinAt > Date.now())) this.joinVoice();
-        } else if (p.t === 'VOICE_STATE_UPDATE' && p.d.user_id === this.userId && this.target) {
-          const ch = p.d.channel_id;
-          if (ch === this.target.channelId) {
-            if (!this.inVoice) {
-              const quick = this._announced && this._leftAt && Date.now() - this._leftAt < 90000;
-              this.setInVoice(true);
-              if (!this._announced) log(this, 'join', 'دخل ' + (this.target.channelName || 'الروم') + (this.target.guildName ? ' في ' + this.target.guildName : ''));
-              else if (!quick) log(this, 'rejoin', 'رجع للروم بعد انقطاع');
-              this._announced = true;
-            }
-          } else {
-            const wasIn = this.inVoice;
-            this.setInVoice(false);
-            if (!this.running) return;
-            if (this.rejoinAt > Date.now()) return; // already waiting
-            if (ch) {
-              if (wasIn) log(this, 'moved', 'أحد سحبه لروم ثاني' + (this.autoRejoin ? '، بيرجع لرومه بعد ' + fmtDelay(this.rejoinDelay) : ''));
-              if (this.autoRejoin) this.scheduleRejoin();
-            } else {
-              if (this.autoRejoin) {
-                if (wasIn) log(this, 'kick', 'انطرد أو انفصل من الروم، بيرجع بعد ' + fmtDelay(this.rejoinDelay));
-                this.scheduleRejoin();
-              } else {
-                log(this, 'kick', 'انطرد من الروم، والرجوع التلقائي مقفل فتوقف');
-                this.running = false; this.status = 'left'; save();
-                setTimeout(() => { if (!this.running) this.closeSocket(); }, 500);
-              }
-            }
-          }
-        }
+        this.handleDispatch(p);
       }
     };
 
@@ -358,11 +411,13 @@ function load() {
   settings = Object.assign(settings, st.settings || {});
   settings.gate = Object.assign({ guildId: '', guildName: '', roles: [] }, settings.gate || {});
   if (!Array.isArray(settings.gate.roles)) settings.gate.roles = [];
-  if (settings.gate.roleId && !settings.gate.roles.some((r) => r.id === settings.gate.roleId)) {
-    settings.gate.roles.push({ id: settings.gate.roleId, name: settings.gate.roleName || '', color: Number(settings.gate.roleColor) || 0 });
+  if (settings.gate.roleId) {
+    if (!settings.gate.roles.some((r) => r.id === settings.gate.roleId)) settings.gate.roles.push({ id: settings.gate.roleId, name: settings.gate.roleName || '', color: Number(settings.gate.roleColor) || 0 });
   }
   delete settings.gate.roleId; delete settings.gate.roleName; delete settings.gate.roleColor;
   if (!Array.isArray(settings.bans)) settings.bans = [];
+  if (!THEMES.includes(settings.theme)) settings.theme = 'falcon';
+  if (process.env.ADMIN_RESET === '1' && settings.admin) { settings.admin = null; console.warn('ADMIN_RESET=1: stored admin password cleared. Remove this variable now.'); }
   events = Array.isArray(st.events) ? st.events : [];
   accounts = (st.accounts || []).filter((c) => c && c.token).map((c) => new Account(c));
   let i = 0;
@@ -385,11 +440,15 @@ setInterval(() => {
   for (const a of accounts) {
     if (!a.running || !a.rejoinAt || a.rejoinAt > now) continue;
     a.rejoinAt = 0;
+    if (a.yielded) continue;
     if (a.ws && a.ws.readyState === 1 && a.status === 'connected') a.joinVoice();
     else { a.status = 'connecting'; setTimeout(() => { if (a.running) a.connect(); }, (k++) * 6000); }
     save();
   }
 }, 3000);
+
+// safety net: while yielded, re-check the owner's real voice state now and then
+setInterval(() => { accounts.forEach((a) => { if (a.yielded) a.verifyYield(); }); }, 45000);
 
 // schedule: start/stop on window edges
 setInterval(() => {
@@ -405,6 +464,11 @@ setInterval(() => {
 }, 20000);
 
 // ---------------- members / OAuth ----------------
+function adminPassOk(pw) {
+  const a = settings.admin;
+  if (a && a.hash) return safeEqual(hashPass(pw, a.salt), a.hash);
+  return safeEqual(pw, SITE_PASSWORD);
+}
 function hashPass(pw, salt) { return crypto.scryptSync(String(pw), salt, 32).toString('hex'); }
 function roleHex(c) { return c ? '#' + Number(c).toString(16).padStart(6, '0') : '#99aab5'; }
 
@@ -449,6 +513,12 @@ async function recheck(m) {
   save();
   return ok;
 }
+function isBanned(id) { return settings.bans.some((b) => b.id === String(id)); }
+function enforceBan(id) {
+  for (const [sid, s] of sessions) if (s.kind === 'member' && s.id === id) sessions.delete(sid);
+  for (const [pid, pd] of pending) if (pd.id === id) pending.delete(pid);
+  accounts.filter((a) => a.owner === id && a.running).forEach((a) => a.stop());
+}
 function revoke(m, reason) {
   for (const [sid, s] of sessions) if (s.kind === 'member' && s.id === m.id) sessions.delete(sid);
   accounts.filter((a) => a.owner === m.id && a.running).forEach((a) => a.stop());
@@ -467,12 +537,6 @@ setInterval(async () => {
 const SESSION_MS = 7 * 86400000;
 const sessions = new Map();  // sid -> {kind:'admin'|'member', id, exp}
 const pending = new Map();   // pid -> {member data, exp}
-function isBanned(id) { return settings.bans.some((b) => b.id === String(id)); }
-function enforceBan(id) {
-  for (const [sid, s] of sessions) if (s.kind === 'member' && s.id === id) sessions.delete(sid);
-  for (const [pid, pd] of pending) if (pd.id === id) pending.delete(pid);
-  accounts.filter((a) => a.owner === id && a.running).forEach((a) => a.stop());
-}
 const newSid = () => crypto.randomBytes(32).toString('base64url');
 function getSession(sid) {
   if (!sid || sid.length > 100) return null;
@@ -626,7 +690,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---------- public ----------
     if (req.method === 'GET' && p === '/api/public') {
-      return json(res, 200, { discordLogin: OAUTH_ON && settings.gate.roles.length > 0, roles: publicRole() });
+      return json(res, 200, { discordLogin: OAUTH_ON && settings.gate.roles.length > 0, roles: publicRole(), theme: settings.theme });
     }
     if (req.method === 'GET' && p === '/api/pending') {
       const pd = ckz.pend ? pending.get(ckz.pend) : null;
@@ -664,7 +728,7 @@ const server = http.createServer(async (req, res) => {
       const lb = bucket(req, 'alogin', 15 * 60000);
       if (lb.n >= 5 || tooManyGlobal()) return json(res, 429, { error: 'محاولات كثيرة، انتظر 15 دقيقة' });
       const { password } = await readBody(req, 4000);
-      if (typeof password !== 'string' || !password || password.length > 200 || !safeEqual(password, SITE_PASSWORD)) {
+      if (typeof password !== 'string' || !password || password.length > 200 || !adminPassOk(password)) {
         lb.n++; failGlobal();
         await sleep(400 + Math.random() * 400);
         return json(res, 401, { error: 'كلمة السر غلط (باقي ' + Math.max(0, 5 - lb.n) + ' محاولات)' });
@@ -701,7 +765,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true }, { 'Set-Cookie': ck('sid', '', 0) });
     }
     if (req.method === 'POST' && p === '/api/me/password') {
-      if (isAdmin) return json(res, 400, { error: 'كلمة سر الأدمن تتغير من متغير SITE_PASSWORD في الاستضافة' });
+      if (isAdmin) return json(res, 400, { error: 'كلمة سر الأدمن تتغير من تبويب الأدمن' });
       const cb = bucket(req, 'chpass', 15 * 60000);
       if (cb.n >= 6) return json(res, 429, { error: 'محاولات كثيرة، انتظر 15 دقيقة' });
       const b = await readBody(req, 4000);
@@ -799,7 +863,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/webhook/test') {
       const w = isAdmin ? settings.webhook : me.webhook;
       if (!w) return json(res, 400, { error: 'احفظ رابط الويب هوك أول' });
-      webhook(w, { title: '🐉 DRACO', description: 'التنبيهات شغالة! بيوصلك هنا كل جديد عن حساباتك.', color: 0xe8b45a, timestamp: new Date().toISOString() });
+      webhook(w, { title: '🦅 FALCON', description: 'التنبيهات شغالة! بيوصلك هنا كل جديد عن حساباتك.', color: 0xe8b45a, timestamp: new Date().toISOString() });
       return json(res, 200, { ok: true });
     }
 
@@ -809,8 +873,9 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === 'GET' && p === '/api/admin/settings') {
         return json(res, 200, {
-          gate: { guildId: settings.gate.guildId, guildName: settings.gate.guildName, roles: settings.gate.roles.map((r) => ({ id: r.id, name: r.name, color: r.color, hex: roleHex(r.color) })) }, maxPerMember: settings.maxPerMember,
-          oauth: OAUTH_ON, callback: baseUrl(req) + '/auth/callback', tz: TZ, weakPass: WEAK_ADMIN_PASS,
+          gate: { guildId: settings.gate.guildId, guildName: settings.gate.guildName, roles: settings.gate.roles.map((r) => ({ ...r, hex: roleHex(r.color) })) },
+          maxPerMember: settings.maxPerMember, theme: settings.theme, adminCustom: !!(settings.admin && settings.admin.hash),
+          oauth: OAUTH_ON, callback: baseUrl(req) + '/auth/callback', tz: TZ, weakPass: weakAdmin(),
           sessions: sessions.size,
         });
       }
@@ -818,24 +883,33 @@ const server = http.createServer(async (req, res) => {
         const b = await readBody(req);
         if (b.gate) {
           const g = b.gate;
-          const list = Array.isArray(g.roles) ? g.roles : [];
-          if ((g.guildId && !isId(g.guildId)) || list.length > 25 || list.some((r) => !r || !isId(r.id))) return json(res, 400, { error: 'الأرقام غير صحيحة' });
-          if (list.length && !g.guildId) return json(res, 400, { error: 'لازم تحدد السيرفر' });
-          const seen = new Set(), roles = [];
-          for (const r of list) {
-            if (seen.has(String(r.id))) continue;
-            seen.add(String(r.id));
-            roles.push({ id: String(r.id), name: String(r.name || '').slice(0, 100), color: Number(r.color) || 0 });
-          }
+          const roles = Array.isArray(g.roles) ? g.roles.slice(0, 20) : [];
+          if ((g.guildId && !isId(g.guildId)) || roles.some((r) => !r || !isId(r.id))) return json(res, 400, { error: 'الأرقام غير صحيحة' });
+          const seen = new Set();
           settings.gate = {
-            guildId: roles.length ? String(g.guildId) : '',
-            guildName: roles.length ? String(g.guildName || '').slice(0, 100) : '',
-            roles,
+            guildId: g.guildId || '', guildName: String(g.guildName || '').slice(0, 100),
+            roles: roles.filter((r) => !seen.has(r.id) && seen.add(r.id)).map((r) => ({ id: r.id, name: String(r.name || '').slice(0, 100), color: Number(r.color) || 0 })),
           };
           members.forEach((m) => { m.lastCheck = 0; });
-          log(null, 'role', roles.length ? 'تم تحديث رتب الدخول: ' + roles.map((r) => r.name || r.id).join('، ') : 'تم إلغاء رتب الدخول', { name: 'الأدمن', webhook: false });
+          log(null, 'role', settings.gate.roles.length ? 'الرتب المسموحة: ' + settings.gate.roles.map((r) => r.name || r.id).join('، ') : 'تم إلغاء رتب الدخول', { name: 'الأدمن', webhook: false });
         }
+        if (b.theme !== undefined) { if (!THEMES.includes(b.theme)) return json(res, 400, { error: 'ثيم غير معروف' }); settings.theme = b.theme; }
         if (b.maxPerMember !== undefined) settings.maxPerMember = Math.max(0, Math.min(50, parseInt(b.maxPerMember, 10) || 0));
+        save();
+        return json(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && p === '/api/admin/password') {
+        const cb = bucket(req, 'achpass', 15 * 60000);
+        if (cb.n >= 5) return json(res, 429, { error: 'محاولات كثيرة، انتظر 15 دقيقة' });
+        const b = await readBody(req, 4000);
+        if (typeof b.old !== 'string' || typeof b.new !== 'string' || b.new.length > 200) return json(res, 400, { error: 'بيانات غير صالحة' });
+        if (!adminPassOk(b.old)) { cb.n++; return json(res, 401, { error: 'كلمة السر الحالية غلط' }); }
+        if (b.new.length < 12) return json(res, 400, { error: 'كلمة سر الأدمن لازم تكون 12 خانة أو أكثر' });
+        if (b.new === b.old) return json(res, 400, { error: 'اختر كلمة سر مختلفة عن الحالية' });
+        const salt = crypto.randomBytes(16).toString('hex');
+        settings.admin = { salt, hash: hashPass(b.new, salt), at: Date.now() };
+        for (const [sid, s2] of sessions) if (s2.kind === 'admin' && sid !== ckz.sid) sessions.delete(sid);
+        log(null, 'info', 'تم تغيير كلمة سر الأدمن من الموقع', { name: 'الأدمن', webhook: true });
         save();
         return json(res, 200, { ok: true });
       }
@@ -942,6 +1016,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && action === '/settings') {
       const b = await readBody(req);
       if (typeof b.autoRejoin === 'boolean') acc.autoRejoin = b.autoRejoin;
+      if (typeof b.yieldToMe === 'boolean') { acc.yieldToMe = b.yieldToMe; if (!b.yieldToMe && acc.yielded) { acc.setYield(false); } }
       let voice = false, pres = false;
       if (typeof b.mute === 'boolean' && b.mute !== acc.mute) { acc.mute = b.mute; voice = true; }
       if (typeof b.deaf === 'boolean' && b.deaf !== acc.deaf) { acc.deaf = b.deaf; voice = true; }
@@ -986,7 +1061,7 @@ server.headersTimeout = 20000;
 server.requestTimeout = 30000;
 
 server.listen(PORT, () => {
-  console.log('DRACO running on port ' + PORT + (OAUTH_ON ? ' (Discord login ON)' : ' (Discord login OFF)'));
+  console.log('FALCON running on port ' + PORT + (OAUTH_ON ? ' (Discord login ON)' : ' (Discord login OFF)'));
   load();
 });
 setInterval(() => { const n = Date.now(); for (const [k, v] of pending) if (v.exp < n) pending.delete(k); }, 60000);
@@ -1003,17 +1078,17 @@ const PAGE = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#060303">
+<meta name="theme-color" content="#03060d">
 <meta name="referrer" content="no-referrer">
-<title>DRACO</title>
+<title>FALCON</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M8 50Q50 8 92 50Q50 92 8 50Z' fill='%23f5b041'/%3E%3Cpath d='M50 22Q58 50 50 78Q42 50 50 22Z' fill='%23100'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Cinzel:wght@500;700&family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Michroma&family=Orbitron:wght@500;700&family=Pirata+One&family=Cinzel:wght@500;700&family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
 <style>
   @property --ang{syntax:'<angle>';inherits:false;initial-value:0deg}
   :root{
-    --bg:#060303; --panel:rgba(20,9,8,.78); --panel2:rgba(10,5,4,.9);
-    --line:rgba(214,162,74,.18); --line2:rgba(214,162,74,.42);
+    --bg:#060303; --panel:rgba(var(--p1-rgb),.78); --panel2:rgba(var(--p2-rgb),.9);
+    --line:rgba(var(--line-rgb),.18); --line2:rgba(var(--line-rgb),.42);
     --txt:#f7ecdb; --mut:#a8907c; --dim:#6d5748;
     --gold:#e8b45a; --gold2:#ffdc93; --ember:#ee5a24; --ember2:#ff8a3d; --blood:#7a0f0f;
     --ok:#46e08f; --warn:#ffb020; --bad:#ff4040;
@@ -1023,9 +1098,9 @@ const PAGE = `<!doctype html>
   html{background:var(--bg)}
   body{margin:0;min-height:100vh;color:var(--txt);font-family:'Cairo',system-ui,sans-serif;overflow-x:hidden;
     background:
-      radial-gradient(ellipse 70% 45% at 50% -8%, rgba(190,35,12,.42), transparent 70%),
-      radial-gradient(ellipse 50% 35% at 85% 105%, rgba(150,25,10,.28), transparent 70%),
-      radial-gradient(ellipse 50% 35% at 10% 100%, rgba(120,20,10,.22), transparent 70%),
+      radial-gradient(ellipse 70% 45% at 50% -8%, rgba(var(--bg1-rgb),.42), transparent 70%),
+      radial-gradient(ellipse 50% 35% at 85% 105%, rgba(var(--bg2-rgb),.28), transparent 70%),
+      radial-gradient(ellipse 50% 35% at 10% 100%, rgba(var(--bg3-rgb),.22), transparent 70%),
       var(--bg);
     background-attachment:fixed}
   body:after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
@@ -1034,15 +1109,15 @@ const PAGE = `<!doctype html>
   .hide{display:none!important}
 
   /* ================= SPLASH ================= */
-  #splash{position:fixed;inset:0;z-index:50;display:grid;place-items:center;background:#030101;
+  #splash{position:fixed;inset:0;z-index:50;display:grid;place-items:center;background:var(--splash-bg);
     transition:opacity .9s ease, visibility .9s}
   #splash.done{opacity:0;visibility:hidden}
   #splash .in{text-align:center}
-  #splash .eye{width:130px;height:130px;animation:eyeOpen 1.3s cubic-bezier(.2,.9,.2,1) both;filter:drop-shadow(0 0 30px rgba(255,110,30,.7))}
-  #splash .word{font-family:'Cinzel Decorative',serif;font-weight:900;font-size:54px;letter-spacing:12px;margin-top:10px;direction:ltr}
+  #splash .eye{width:130px;height:130px;animation:eyeOpen 1.3s cubic-bezier(.2,.9,.2,1) both;filter:drop-shadow(0 0 30px rgba(var(--glow-rgb),.7))}
+  #splash .word{font-family:var(--fd);font-weight:900;font-size:54px;letter-spacing:12px;margin-top:10px;direction:ltr}
   #splash .word span{display:inline-block;opacity:0;transform:translateY(18px) scale(.9);filter:blur(6px);
     animation:letter .7s cubic-bezier(.2,.9,.2,1) forwards;
-    background:linear-gradient(180deg,#fff4d2,var(--gold2) 35%,var(--gold) 60%,#8f5016);-webkit-background-clip:text;background-clip:text;color:transparent}
+    background:linear-gradient(180deg,var(--shine),var(--gold2) 35%,var(--gold) 60%,var(--gold3));-webkit-background-clip:text;background-clip:text;color:transparent}
   #splash .line{height:1px;width:0;margin:14px auto 0;background:linear-gradient(90deg,transparent,var(--gold),transparent);animation:line 1s .9s forwards}
   @keyframes eyeOpen{0%{transform:scaleY(.02) scaleX(.6);opacity:0}40%{opacity:1}100%{transform:none}}
   @keyframes letter{to{opacity:1;transform:none;filter:none}}
@@ -1054,12 +1129,12 @@ const PAGE = `<!doctype html>
   .eye .spikes{transform-origin:50px 50px;animation:spin 40s linear infinite}
   @keyframes blink{0%,93%,100%{transform:scaleX(1)}95%{transform:scaleX(.2)}}
   @keyframes spin{to{transform:rotate(360deg)}}
-  .gtext{font-family:'Cinzel Decorative',serif;font-weight:900;
-    background:linear-gradient(180deg,#fff3cf 0%,var(--gold2) 30%,var(--gold) 58%,#8f5016 100%);
-    -webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 0 16px rgba(232,130,40,.3))}
+  .gtext{font-family:var(--fd);font-weight:900;
+    background:linear-gradient(180deg,var(--shine) 0%,var(--gold2) 30%,var(--gold) 58%,var(--gold3) 100%);
+    -webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 0 16px rgba(var(--acc-rgb),.3))}
 
   .panel{position:relative;background:linear-gradient(160deg,var(--panel),var(--panel2));border:1px solid var(--line);
-    border-radius:var(--r);padding:20px;box-shadow:0 14px 50px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,210,140,.06);
+    border-radius:var(--r);padding:20px;box-shadow:0 14px 50px rgba(0,0,0,.6),inset 0 1px 0 rgba(var(--hi-rgb),.06);
     backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
   .panel .crn{position:absolute;width:16px;height:16px;border:2px solid var(--gold);opacity:.75;pointer-events:none}
   .crn.a{top:-1px;right:-1px;border-left:0;border-bottom:0;border-top-right-radius:var(--r)}
@@ -1070,22 +1145,22 @@ const PAGE = `<!doctype html>
 
   input[type=password],input[type=search],textarea{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);
     background:rgba(0,0,0,.5);color:var(--txt);font-size:14px;font-family:inherit;outline:none;transition:.25s}
-  input:focus,textarea:focus{border-color:var(--gold);box-shadow:0 0 0 3px rgba(232,180,90,.14),0 0 22px rgba(238,90,36,.18)}
+  input:focus,textarea:focus{border-color:var(--gold);box-shadow:0 0 0 3px rgba(var(--gold-rgb),.14),0 0 22px rgba(var(--acc-rgb),.18)}
   textarea{min-height:92px;resize:vertical;-webkit-text-security:disc}
   ::placeholder{color:#6f5a4b}
 
-  .btn{position:relative;overflow:hidden;font-family:inherit;font-weight:800;color:#fff;border:1px solid rgba(255,200,120,.35);border-radius:12px;
+  .btn{position:relative;overflow:hidden;font-family:inherit;font-weight:800;color:#fff;border:1px solid rgba(var(--hi-rgb),.35);border-radius:12px;
     padding:10px 16px;font-size:14px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;
-    background:linear-gradient(180deg,#f36a2e,#b0250d);box-shadow:0 6px 18px rgba(200,50,15,.35),inset 0 1px 0 rgba(255,255,255,.22);
+    background:linear-gradient(180deg,var(--b1),var(--b2));box-shadow:0 6px 18px rgba(var(--acc-rgb),.35),inset 0 1px 0 rgba(255,255,255,.22);
     transition:transform .15s, box-shadow .25s, filter .25s}
   .btn:after{content:"";position:absolute;top:0;bottom:0;width:40%;left:-60%;transform:skewX(-20deg);
-    background:linear-gradient(90deg,transparent,rgba(255,240,200,.35),transparent);transition:left .55s}
+    background:linear-gradient(90deg,transparent,rgba(var(--shine-rgb),.35),transparent);transition:left .55s}
   .btn:hover:after{left:130%}
-  .btn:hover{transform:translateY(-2px);filter:brightness(1.1);box-shadow:0 10px 26px rgba(230,70,20,.5),inset 0 1px 0 rgba(255,255,255,.25)}
+  .btn:hover{transform:translateY(-2px);filter:brightness(1.1);box-shadow:0 10px 26px rgba(var(--acc-rgb),.5),inset 0 1px 0 rgba(255,255,255,.25)}
   .btn:active{transform:translateY(0) scale(.98)}
-  .btn.ghost{background:linear-gradient(180deg,rgba(50,30,24,.9),rgba(22,13,10,.95));border-color:var(--line);box-shadow:none;color:var(--txt)}
-  .btn.ghost:hover{border-color:var(--gold);box-shadow:0 0 18px rgba(232,180,90,.18)}
-  .btn.gold{background:linear-gradient(180deg,var(--gold2),#b9792a);color:#2a1406;border-color:#ffe6b0;box-shadow:0 6px 20px rgba(232,180,90,.35)}
+  .btn.ghost{background:linear-gradient(180deg,rgba(var(--p3-rgb),.9),rgba(var(--p1-rgb),.95));border-color:var(--line);box-shadow:none;color:var(--txt)}
+  .btn.ghost:hover{border-color:var(--gold);box-shadow:0 0 18px rgba(var(--gold-rgb),.18)}
+  .btn.gold{background:linear-gradient(180deg,var(--gold2),var(--gold3));color:var(--on-gold);border-color:var(--hi2);box-shadow:0 6px 20px rgba(var(--gold-rgb),.35)}
   .btn.danger{background:linear-gradient(180deg,#c92222,#6a0b0b)}
   .btn.icon{padding:10px 12px}
   .btn:disabled{opacity:.38;cursor:default;transform:none;filter:none}
@@ -1096,14 +1171,14 @@ const PAGE = `<!doctype html>
   /* ================= LOGIN ================= */
   #login{position:relative;z-index:2;min-height:100vh;display:grid;place-items:center;padding:20px}
   #login .panel{width:100%;max-width:410px;text-align:center;padding:34px 26px 28px;animation:rise .8s cubic-bezier(.2,.9,.2,1) both}
-  #login .eye{width:110px;height:110px;margin:0 auto 4px;filter:drop-shadow(0 0 22px rgba(255,110,30,.6))}
+  #login .eye{width:110px;height:110px;margin:0 auto 4px;filter:drop-shadow(0 0 22px rgba(var(--glow-rgb),.6))}
   #login .gtext{font-size:46px;letter-spacing:9px;direction:ltr}
-  #login .tag{font-family:'Cinzel',serif;font-size:11px;letter-spacing:5px;color:var(--mut);margin:6px 0 26px;direction:ltr}
+  #login .tag{font-family:var(--fd2);font-size:11px;letter-spacing:5px;color:var(--mut);margin:6px 0 26px;direction:ltr}
   #login .ptitle{justify-content:center}
   .shake{animation:shake .45s}
   @keyframes shake{20%,60%{transform:translateX(-8px)}40%,80%{transform:translateX(8px)}}
   #flash{position:fixed;inset:0;z-index:40;pointer-events:none;opacity:0;
-    background:radial-gradient(circle at center, rgba(255,170,60,.9), rgba(200,40,10,.6) 40%, transparent 75%)}
+    background:radial-gradient(circle at center, rgba(var(--glow-rgb),.9), rgba(var(--bg1-rgb),.6) 40%, transparent 75%)}
   #flash.go{animation:flash 1.1s ease-out}
   @keyframes flash{0%{opacity:0;transform:scale(.4)}25%{opacity:1}100%{opacity:0;transform:scale(1.6)}}
 
@@ -1111,12 +1186,12 @@ const PAGE = `<!doctype html>
   #app{position:relative;z-index:2;max-width:1180px;margin:auto;padding:18px 16px 30px}
   .top{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:6px 0 22px;animation:drop .7s cubic-bezier(.2,.9,.2,1) both}
   .brand{display:flex;align-items:center;gap:14px}
-  .brand .eye{width:60px;height:60px;filter:drop-shadow(0 0 14px rgba(255,110,30,.55))}
+  .brand .eye{width:60px;height:60px;filter:drop-shadow(0 0 14px rgba(var(--glow-rgb),.55))}
   .brand .gtext{font-size:32px;letter-spacing:6px;line-height:1;margin:0;direction:ltr}
-  .brand .tag{font-family:'Cinzel',serif;font-size:10px;letter-spacing:4px;color:var(--mut);margin-top:6px;direction:ltr;text-align:right}
+  .brand .tag{font-family:var(--fd2);font-size:10px;letter-spacing:4px;color:var(--mut);margin-top:6px;direction:ltr;text-align:right}
   .stats{display:flex;gap:10px;margin-inline-start:auto;flex-wrap:wrap}
-  .stat{min-width:92px;padding:9px 14px;border-radius:14px;border:1px solid var(--line);background:linear-gradient(160deg,rgba(30,14,10,.8),rgba(10,5,4,.85));text-align:center}
-  .stat b{display:block;font-family:'Cinzel',serif;font-size:22px;line-height:1.1;color:var(--gold2)}
+  .stat{min-width:92px;padding:9px 14px;border-radius:14px;border:1px solid var(--line);background:linear-gradient(160deg,rgba(var(--p1-rgb),.8),rgba(var(--p2-rgb),.85));text-align:center}
+  .stat b{display:block;font-family:var(--fd2);font-size:22px;line-height:1.1;color:var(--gold2)}
   .stat span{font-size:11px;color:var(--mut)}
   .stat.live b{color:var(--ok);text-shadow:0 0 12px rgba(70,224,143,.5)}
   .tools{display:flex;gap:8px}
@@ -1138,18 +1213,18 @@ const PAGE = `<!doctype html>
     animation:rise .6s cubic-bezier(.2,.9,.2,1) both;animation-delay:calc(var(--i,0) * 70ms);transition:transform .25s}
   .acard:hover{transform:translateY(-3px)}
   .acard.live{background:conic-gradient(from var(--ang), transparent 0deg, var(--ember) 60deg, var(--gold2) 110deg, transparent 170deg, transparent 190deg, var(--ember) 250deg, var(--gold2) 300deg, transparent 360deg);
-    animation:rise .6s cubic-bezier(.2,.9,.2,1) both, spinb 4s linear infinite;box-shadow:0 0 30px rgba(238,90,36,.22)}
+    animation:rise .6s cubic-bezier(.2,.9,.2,1) both, spinb 4s linear infinite;box-shadow:0 0 30px rgba(var(--acc-rgb),.22)}
   @keyframes spinb{to{--ang:360deg}}
   .acard .in{position:relative;border-radius:calc(var(--r) - 1px);padding:16px;overflow:hidden;
-    background:linear-gradient(165deg,rgba(26,11,9,.96),rgba(9,4,3,.98))}
+    background:linear-gradient(165deg,rgba(var(--p1-rgb),.96),rgba(var(--p2-rgb),.98))}
   .acard .in:before{content:"";position:absolute;inset:0 0 auto 0;height:70px;opacity:.5;pointer-events:none;
-    background:radial-gradient(ellipse 70% 100% at 80% 0%, rgba(238,90,36,.25), transparent 70%)}
+    background:radial-gradient(ellipse 70% 100% at 80% 0%, rgba(var(--acc-rgb),.25), transparent 70%)}
   .acard.live .in:before{background:radial-gradient(ellipse 70% 100% at 80% 0%, rgba(70,224,143,.18), transparent 70%);opacity:.9}
   .head{position:relative;display:flex;align-items:center;gap:12px}
   .ring{position:relative;width:56px;height:56px;flex:none;border-radius:50%;padding:2px;background:linear-gradient(135deg,var(--gold2),#7a3e10)}
   .acard.live .ring{background:conic-gradient(from var(--ang),var(--ok),var(--gold2),var(--ok));animation:spinb 3s linear infinite}
   .av{width:100%;height:100%;border-radius:50%;overflow:hidden;display:grid;place-items:center;font-weight:800;font-size:20px;color:var(--gold2);
-    background:radial-gradient(circle at 30% 30%,#5a2416,#160806);border:2px solid #0b0504}
+    background:radial-gradient(circle at 30% 30%,var(--av1),var(--av2));border:2px solid #0b0504}
   .av img{width:100%;height:100%;object-fit:cover}
   .who{flex:1;min-width:0}
   .who b{display:block;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1179,12 +1254,12 @@ const PAGE = `<!doctype html>
   .tg{display:flex;flex-direction:column;align-items:center;gap:6px;padding:9px 4px;border-radius:12px;border:1px solid var(--line);
     background:rgba(0,0,0,.3);cursor:pointer;font-size:12px;color:var(--mut);transition:.2s;user-select:none}
   .tg:hover{border-color:var(--line2)}
-  .tg.on{color:var(--txt);border-color:rgba(238,90,36,.5);background:linear-gradient(180deg,rgba(238,90,36,.16),rgba(0,0,0,.3))}
+  .tg.on{color:var(--txt);border-color:rgba(var(--acc-rgb),.5);background:linear-gradient(180deg,rgba(var(--acc-rgb),.16),rgba(0,0,0,.3))}
   .switch{position:relative;width:38px;height:20px}
   .switch input{position:absolute;opacity:0;width:0;height:0}
-  .switch i{position:absolute;inset:0;background:#2a1a15;border:1px solid var(--line);border-radius:20px;transition:.25s}
-  .switch i:before{content:"";position:absolute;width:14px;height:14px;top:2px;right:2px;background:#857062;border-radius:50%;transition:.25s cubic-bezier(.3,1.5,.6,1)}
-  .switch input:checked+i{background:linear-gradient(90deg,#b0250d,#f36a2e);border-color:#ffb27a;box-shadow:0 0 12px rgba(243,106,46,.5)}
+  .switch i{position:absolute;inset:0;background:var(--sw-off);border:1px solid var(--line);border-radius:20px;transition:.25s}
+  .switch i:before{content:"";position:absolute;width:14px;height:14px;top:2px;right:2px;background:var(--dim2);border-radius:50%;transition:.25s cubic-bezier(.3,1.5,.6,1)}
+  .switch input:checked+i{background:linear-gradient(90deg,var(--b2),var(--b1));border-color:var(--hi3);box-shadow:0 0 12px rgba(var(--acc-rgb),.5)}
   .switch input:checked+i:before{transform:translateX(-18px);background:#fff3d6}
   .actions{display:flex;gap:8px;margin-top:12px}
   .actions .btn{flex:1}
@@ -1207,21 +1282,21 @@ const PAGE = `<!doctype html>
   .steps{display:flex;gap:8px;margin-bottom:12px}
   .step{flex:1;display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:12px;border:1px solid var(--line);font-size:13px;color:var(--mut);cursor:pointer;transition:.2s;min-width:0}
   .step span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .step em{font-style:normal;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:800;background:#2a1a15;flex:none}
-  .step.act{border-color:var(--gold);color:var(--txt);background:rgba(232,180,90,.07)}
-  .step.act em{background:linear-gradient(180deg,var(--gold2),#b9792a);color:#2a1406}
+  .step em{font-style:normal;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:800;background:var(--sw-off);flex:none}
+  .step.act{border-color:var(--gold);color:var(--txt);background:rgba(var(--gold-rgb),.07)}
+  .step.act em{background:linear-gradient(180deg,var(--gold2),var(--gold3));color:var(--on-gold)}
   .step.dis{opacity:.45;pointer-events:none}
   .mbody{flex:1;min-height:0;overflow:auto;margin-top:10px;padding:2px}
   .mbody::-webkit-scrollbar{width:6px}.mbody::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
   .item{display:flex;align-items:center;gap:10px;padding:10px;border-radius:12px;background:rgba(0,0,0,.4);cursor:pointer;
     border:1px solid var(--line);font-size:14px;overflow:hidden;transition:.18s;animation:pop .35s cubic-bezier(.2,.9,.2,1) both;animation-delay:calc(var(--i,0) * 18ms)}
-  .item:hover{border-color:var(--line2);background:rgba(70,22,10,.45);transform:translateY(-1px)}
-  .item.sel{border-color:var(--gold);background:linear-gradient(135deg,rgba(238,90,36,.25),rgba(232,180,90,.12));box-shadow:0 0 16px rgba(238,90,36,.3)}
-  .item img,.ph{width:34px;height:34px;border-radius:50%;flex:none;background:#2a1712;display:grid;place-items:center;font-size:13px;border:1px solid var(--line);object-fit:cover}
+  .item:hover{border-color:var(--line2);background:rgba(var(--bg2-rgb),.45);transform:translateY(-1px)}
+  .item.sel{border-color:var(--gold);background:linear-gradient(135deg,rgba(var(--acc-rgb),.25),rgba(var(--gold-rgb),.12));box-shadow:0 0 16px rgba(var(--acc-rgb),.3)}
+  .item img,.ph{width:34px;height:34px;border-radius:50%;flex:none;background:var(--p3s);display:grid;place-items:center;font-size:13px;border:1px solid var(--line);object-fit:cover}
   .item span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .item .ci{width:18px;height:18px;color:var(--gold);flex:none}
-  .cat{grid-column:1/-1;font-family:'Cinzel','Cairo',serif;font-size:11px;letter-spacing:1.5px;color:var(--gold);opacity:.75;margin:10px 4px 0;text-transform:uppercase}
+  .cat{grid-column:1/-1;font-family:var(--fd2),'Cairo',serif;font-size:11px;letter-spacing:1.5px;color:var(--gold);opacity:.75;margin:10px 4px 0;text-transform:uppercase}
   .loading{grid-column:1/-1;display:flex;justify-content:center;padding:36px}
   .loading .eye{width:54px;height:54px;animation:breathe 1.2s ease-in-out infinite}
   @keyframes breathe{50%{transform:scale(.85);opacity:.5}}
@@ -1231,7 +1306,7 @@ const PAGE = `<!doctype html>
   /* ================= TOASTS ================= */
   #toasts{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:60;display:flex;flex-direction:column;gap:8px;align-items:center;width:calc(100% - 32px);max-width:420px;pointer-events:none}
   .toast{display:flex;align-items:center;gap:10px;padding:11px 16px;border-radius:14px;border:1px solid var(--line2);font-size:14px;width:100%;
-    background:linear-gradient(160deg,rgba(34,14,10,.97),rgba(12,6,5,.97));box-shadow:0 12px 34px rgba(0,0,0,.6);animation:tin .45s cubic-bezier(.2,.9,.2,1) both}
+    background:linear-gradient(160deg,rgba(var(--p1-rgb),.97),rgba(var(--p2-rgb),.97));box-shadow:0 12px 34px rgba(0,0,0,.6);animation:tin .45s cubic-bezier(.2,.9,.2,1) both}
   .toast.out{animation:tout .35s forwards}
   .toast i{width:8px;height:8px;border-radius:50%;flex:none;background:var(--gold);box-shadow:0 0 10px var(--gold)}
   .toast.ok i{background:var(--ok);box-shadow:0 0 10px var(--ok)}
@@ -1243,7 +1318,7 @@ const PAGE = `<!doctype html>
   @keyframes drop{from{opacity:0;transform:translateY(-16px)}}
   @keyframes pop{from{opacity:0;transform:scale(.94)}}
 
-  footer{text-align:center;font-family:'Cinzel',serif;font-size:11px;letter-spacing:4px;color:#4e3c31;padding:30px 0 4px;direction:ltr}
+  footer{text-align:center;font-family:var(--fd2);font-size:11px;letter-spacing:4px;color:var(--dim);padding:30px 0 4px;direction:ltr}
 
   @media (max-width:900px){
     .layout{grid-template-columns:1fr}
@@ -1261,24 +1336,24 @@ const PAGE = `<!doctype html>
   @media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;animation-iteration-count:1!important;transition:none!important}#embers{display:none}}
   /* ================= v3 additions ================= */
   .who .cs{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
-  .ring .pdot{position:absolute;bottom:0;left:0;width:15px;height:15px;border-radius:50%;border:3px solid #0d0605;background:#6d5748}
+  .ring .pdot{position:absolute;bottom:0;left:0;width:15px;height:15px;border-radius:50%;border:3px solid var(--bg);background:#6d5748}
   .pdot.online{background:var(--ok)} .pdot.idle{background:var(--warn)} .pdot.dnd{background:var(--bad)} .pdot.invisible{background:#7d7d7d}
-  .owner{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--gold2);background:rgba(232,180,90,.08);border:1px solid var(--line);padding:1px 8px;border-radius:20px;margin-top:4px;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .owner{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--gold2);background:rgba(var(--gold-rgb),.08);border:1px solid var(--line);padding:1px 8px;border-radius:20px;margin-top:4px;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
   .owner img,.owner svg{width:12px;height:12px;border-radius:50%;flex:none}
   .av svg{width:55%;height:55%}
   .callout code{display:inline;padding:1px 6px;margin:0 2px}
   .acard{display:flex;flex-direction:column}
   .acard .in{flex:1}
   .up{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:10px}
-  .up div{text-align:center;padding:7px 4px;border-radius:10px;background:rgba(0,0,0,.28);border:1px solid rgba(214,162,74,.1)}
+  .up div{text-align:center;padding:7px 4px;border-radius:10px;background:rgba(0,0,0,.28);border:1px solid rgba(var(--line-rgb),.1)}
   .up b{display:block;font-family:'Cairo',sans-serif;font-weight:800;font-size:14px;color:var(--gold2);unicode-bidi:plaintext}
-  .up b.u1{direction:ltr;font-family:'Cinzel','Cairo',serif;letter-spacing:.5px}
+  .up b.u1{direction:ltr;font-family:var(--fd2),'Cairo',serif;letter-spacing:.5px}
   .up span{font-size:11px;color:var(--dim)}
   .acard.live .up div:first-child b{color:var(--ok);text-shadow:0 0 10px rgba(70,224,143,.45)}
   .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
   .chip{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;padding:3px 9px;border-radius:20px;border:1px solid var(--line);color:var(--mut);background:rgba(0,0,0,.3)}
   .chip svg{width:13px;height:13px}
-  .chip.gold{color:var(--gold2);border-color:rgba(232,180,90,.4)}
+  .chip.gold{color:var(--gold2);border-color:rgba(var(--gold-rgb),.4)}
   .gear{flex:0 0 auto!important}
 
   /* role chip like discord */
@@ -1298,19 +1373,19 @@ const PAGE = `<!doctype html>
   .tab{flex:1;min-width:max-content;display:flex;align-items:center;justify-content:center;gap:7px;padding:9px 14px;border-radius:10px;border:0;background:none;color:var(--mut);font-family:inherit;font-weight:700;font-size:14px;cursor:pointer;transition:.2s;position:relative}
   .tab svg{width:16px;height:16px}
   .tab:hover{color:var(--txt)}
-  .tab.act{color:#2a1406;background:linear-gradient(180deg,var(--gold2),#c08431);box-shadow:0 4px 16px rgba(232,180,90,.25)}
+  .tab.act{color:var(--on-gold);background:linear-gradient(180deg,var(--gold2),var(--gold3));box-shadow:0 4px 16px rgba(var(--gold-rgb),.25)}
   .tab .badge{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--ember);color:#fff;font-size:11px;display:grid;place-items:center}
   .view{animation:rise .45s cubic-bezier(.2,.9,.2,1) both}
 
   /* rows (log, members) */
   .rows{display:flex;flex-direction:column;gap:8px}
-  .row{display:flex;align-items:center;gap:12px;padding:11px 14px;border-radius:12px;border:1px solid var(--line);background:linear-gradient(160deg,rgba(24,10,8,.85),rgba(10,5,4,.9));animation:pop .3s both;animation-delay:calc(var(--i,0) * 15ms)}
+  .row{display:flex;align-items:center;gap:12px;padding:11px 14px;border-radius:12px;border:1px solid var(--line);background:linear-gradient(160deg,rgba(var(--p1-rgb),.85),rgba(var(--p2-rgb),.9));animation:pop .3s both;animation-delay:calc(var(--i,0) * 15ms)}
   .row .ic{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;flex:none;font-size:16px;background:rgba(0,0,0,.4);border:1px solid var(--line)}
   .row .ic.join,.row .ic.rejoin{border-color:rgba(70,224,143,.4);box-shadow:inset 0 0 12px rgba(70,224,143,.15)}
   .row .ic.kick,.row .ic.token{border-color:rgba(255,64,64,.4);box-shadow:inset 0 0 12px rgba(255,64,64,.15)}
   .row .ic.moved{border-color:rgba(255,176,32,.4)}
-  .row .ic.sched{border-color:rgba(232,180,90,.45)}
-  .row .ic.role{border-color:rgba(238,90,36,.45)}
+  .row .ic.sched{border-color:rgba(var(--gold-rgb),.45)}
+  .row .ic.role{border-color:rgba(var(--acc-rgb),.45)}
   .row .tx{flex:1;min-width:0;font-size:13.5px;line-height:1.5}
   .row .tx b{color:var(--gold2)}
   .row .tm{font-size:12px;color:var(--dim);white-space:nowrap;direction:ltr}
@@ -1326,14 +1401,14 @@ const PAGE = `<!doctype html>
   .field{margin-top:14px}
   .field label.lb{display:block;font-size:13px;color:var(--mut);margin-bottom:6px;font-weight:600}
   input[type=text],input[type=url],input[type=number],input[type=time],select{width:100%;padding:11px 13px;border-radius:12px;border:1px solid var(--line);background:rgba(0,0,0,.5);color:var(--txt);font-size:14px;font-family:inherit;outline:none;transition:.25s;color-scheme:dark}
-  input[type=text]:focus,input[type=url]:focus,input[type=number]:focus,input[type=time]:focus,select:focus{border-color:var(--gold);box-shadow:0 0 0 3px rgba(232,180,90,.14)}
+  input[type=text]:focus,input[type=url]:focus,input[type=number]:focus,input[type=time]:focus,select:focus{border-color:var(--gold);box-shadow:0 0 0 3px rgba(var(--gold-rgb),.14)}
   .two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
   .emo{display:grid;grid-template-columns:70px 1fr;gap:10px}
   .emo input:first-child{text-align:center;font-size:18px}
   .seg{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
   .seg button{display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px 4px;border-radius:12px;border:1px solid var(--line);background:rgba(0,0,0,.35);color:var(--mut);font-family:inherit;font-size:12px;font-weight:700;cursor:pointer;transition:.2s}
   .seg button i{width:12px;height:12px;border-radius:50%}
-  .seg button.act{color:var(--txt);border-color:var(--gold);background:rgba(232,180,90,.08);box-shadow:0 0 14px rgba(232,180,90,.12)}
+  .seg button.act{color:var(--txt);border-color:var(--gold);background:rgba(var(--gold-rgb),.08);box-shadow:0 0 14px rgba(var(--gold-rgb),.12)}
   .swrow{display:flex;align-items:center;gap:10px;cursor:pointer;font-weight:700;font-size:14px}
   .hint{font-size:12px;color:var(--dim);margin-top:6px;line-height:1.7}
   .hint code{display:inline;padding:1px 6px;font-size:11.5px}
@@ -1345,15 +1420,15 @@ const PAGE = `<!doctype html>
   .rolegrid{display:flex;flex-wrap:wrap;gap:8px}
   .rolegrid .rolechip{cursor:pointer;transition:.2s}
   .rolegrid .rolechip:hover{border-color:var(--line2)}
-  .rolegrid .rolechip.sel{border-color:var(--gold);box-shadow:0 0 14px rgba(232,180,90,.25)}
+  .rolegrid .rolechip.sel{border-color:var(--gold);box-shadow:0 0 14px rgba(var(--gold-rgb),.25)}
   .settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
   .settings-grid .wide{grid-column:1/-1}
 
   /* checklist (bulk step 0) */
   .chk{display:flex;align-items:center;gap:10px}
   .chk .box{width:20px;height:20px;border-radius:6px;border:1.5px solid var(--line2);flex:none;display:grid;place-items:center;transition:.2s}
-  .item.sel .chk .box{background:linear-gradient(180deg,var(--gold2),#b9792a);border-color:var(--gold2)}
-  .item.sel .chk .box:after{content:"✓";color:#2a1406;font-size:13px;font-weight:900}
+  .item.sel .chk .box{background:linear-gradient(180deg,var(--gold2),var(--gold3));border-color:var(--gold2)}
+  .item.sel .chk .box:after{content:"✓";color:var(--on-gold);font-size:13px;font-weight:900}
   .selall{display:flex;justify-content:space-between;align-items:center;margin:10px 2px 0;font-size:13px;color:var(--mut)}
   .selall button{background:none;border:0;color:var(--gold);font-family:inherit;font-weight:700;cursor:pointer}
 
@@ -1379,6 +1454,81 @@ const PAGE = `<!doctype html>
   }
   .dbtn{text-decoration:none!important}
   #lpTag{letter-spacing:0;font-family:'Cairo',sans-serif;font-size:13px;color:var(--ok);direction:rtl}
+
+  /* ================= THEMES ================= */
+  :root,html[data-theme=draco]{
+    --fd:'Cinzel Decorative',serif; --fd2:'Cinzel',serif;
+    --acc-rgb:238,90,36; --glow-rgb:255,110,30; --bg1-rgb:190,35,12; --bg2-rgb:150,25,10; --bg3-rgb:120,20,10;
+    --gold-rgb:232,180,90; --line-rgb:214,162,74; --hi-rgb:255,210,140; --shine-rgb:255,240,200;
+    --p1-rgb:20,9,8; --p2-rgb:10,5,4; --p3-rgb:50,30,24;
+    --b1:#f36a2e; --b2:#b0250d; --gold3:#b9792a; --on-gold:#2a1406; --sw-off:#2a1a15; --shine:#fff4d2;
+    --splash-bg:#030101; --av1:#5a2416; --av2:#160806; --dim2:#857062; --p3s:#2a1712; --hi2:#ffe6b0; --hi3:#ffb27a;
+  }
+  html[data-theme=falcon]{
+    --fd:'Michroma','Cairo',sans-serif; --fd2:'Orbitron','Cairo',sans-serif;
+    --bg:#03060d; --panel:rgba(10,18,32,.78); --panel2:rgba(5,9,18,.9);
+    --line:rgba(140,185,230,.2); --line2:rgba(140,185,230,.46);
+    --txt:#e9f2fc; --mut:#8fa6c2; --dim:#566b86;
+    --gold:#9ec7f0; --gold2:#e4f2ff; --ember:#2f86ff; --ember2:#63b3ff; --blood:#0f2a6a;
+    --acc-rgb:52,140,255; --glow-rgb:90,175,255; --bg1-rgb:20,70,170; --bg2-rgb:14,50,135; --bg3-rgb:10,38,100;
+    --gold-rgb:150,195,235; --line-rgb:140,185,230; --hi-rgb:200,225,255; --shine-rgb:235,245,255;
+    --p1-rgb:10,18,32; --p2-rgb:5,9,18; --p3-rgb:26,40,64;
+    --b1:#3d8bff; --b2:#1346a8; --gold3:#5f86b3; --on-gold:#04101f; --sw-off:#1a2536; --shine:#f0f8ff;
+    --splash-bg:#02040a; --av1:#1a3a66; --av2:#060d18; --dim2:#6d819a; --p3s:#17263d; --hi2:#cfe5ff; --hi3:#8fc3ff;
+  }
+  html[data-theme=vamp]{
+    --fd:'Pirata One','Cairo',serif; --fd2:'Cinzel',serif;
+    --bg:#060104; --panel:rgba(24,7,14,.8); --panel2:rgba(11,3,7,.92);
+    --line:rgba(200,170,160,.2); --line2:rgba(220,60,90,.5);
+    --txt:#f5e8e8; --mut:#ab9096; --dim:#6b5258;
+    --gold:#dccdbd; --gold2:#fff1e6; --ember:#d4143a; --ember2:#ff3b5c; --blood:#5a0610;
+    --acc-rgb:205,20,55; --glow-rgb:255,35,70; --bg1-rgb:125,0,28; --bg2-rgb:95,0,22; --bg3-rgb:65,0,16;
+    --gold-rgb:215,200,185; --line-rgb:200,175,165; --hi-rgb:255,215,205; --shine-rgb:255,240,235;
+    --p1-rgb:24,7,14; --p2-rgb:11,3,7; --p3-rgb:54,16,28;
+    --b1:#d9193f; --b2:#6a0618; --gold3:#8a7a6e; --on-gold:#1c0308; --sw-off:#28111a; --shine:#fff3ee;
+    --splash-bg:#030003; --av1:#4a0a1c; --av2:#12030a; --dim2:#85686e; --p3s:#2a0f18; --hi2:#ffe3d6; --hi3:#ff8a9a;
+  }
+  html[data-theme=falcon] body{background:
+      radial-gradient(ellipse 70% 45% at 50% -8%, rgba(var(--bg1-rgb),.45), transparent 70%),
+      radial-gradient(ellipse 50% 35% at 85% 105%, rgba(var(--bg2-rgb),.3), transparent 70%),
+      radial-gradient(ellipse 50% 35% at 10% 100%, rgba(var(--bg3-rgb),.25), transparent 70%), var(--bg);background-attachment:fixed}
+  html[data-theme=falcon] .gtext,html[data-theme=falcon] #splash .word{font-weight:400}
+  html[data-theme=falcon] #splash .word{font-size:46px;letter-spacing:10px}
+  html[data-theme=vamp] #splash .word{font-size:62px;letter-spacing:8px;font-weight:400}
+  html[data-theme=vamp] .gtext{font-weight:400;letter-spacing:2px}
+  html[data-theme=falcon] .tab.act,html[data-theme=falcon] .btn{letter-spacing:.2px}
+  .eye .wings{transform-origin:50px 40px;animation:sway 5s ease-in-out infinite}
+  .eye .bat{transform-origin:50px 45px;animation:sway 2.4s ease-in-out infinite}
+  @keyframes sway{50%{transform:scale(1.025,.965)}}
+  .eye .pupil{transform-origin:center;transform-box:fill-box}
+  @media(max-width:520px){
+    html[data-theme=falcon] #splash .word{font-size:30px;letter-spacing:6px}
+    html[data-theme=vamp] #splash .word{font-size:44px;letter-spacing:5px}
+  }
+
+  /* ================= ADMIN / THEME PICKER / MISC ================= */
+  .thms{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  .thm{position:relative;display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px 8px 12px;border-radius:14px;border:1px solid var(--line);background:rgba(0,0,0,.3);color:var(--txt);font-family:inherit;cursor:pointer;transition:.25s}
+  .thm:hover{border-color:var(--line2);transform:translateY(-2px)}
+  .thm svg{width:54px;height:54px}
+  .thm b{font-size:13px;font-weight:800}
+  .thm small{font-size:11px;color:var(--mut)}
+  .thm.act{border-color:var(--gold);box-shadow:0 0 0 1px var(--gold),0 8px 26px rgba(var(--acc-rgb),.3);background:rgba(var(--acc-rgb),.1)}
+  .thm.act:after{content:"✓";position:absolute;top:6px;inset-inline-start:8px;font-size:12px;color:var(--gold2)}
+  .thm[data-t=falcon] svg{filter:drop-shadow(0 0 8px rgba(90,175,255,.55))}
+  .thm[data-t=draco] svg{filter:drop-shadow(0 0 8px rgba(255,110,30,.55))}
+  .thm[data-t=vamp] svg{filter:drop-shadow(0 0 8px rgba(255,35,70,.55))}
+  .volrow{display:flex;align-items:center;gap:12px;margin-top:6px}
+  .volrow input{flex:1;accent-color:var(--gold)}
+  .rolechip.sel{outline:2px solid var(--gold);outline-offset:1px}
+  .rolechip .rm{margin-inline-start:6px;border:0;background:rgba(255,255,255,.1);color:var(--txt);width:18px;height:18px;border-radius:50%;cursor:pointer;font-size:12px;line-height:1;padding:0}
+  .rolechip .rm:hover{background:var(--bad)}
+  #curRole{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .admbadge{display:inline-block;font-size:11px;padding:2px 9px;border-radius:99px;background:rgba(var(--acc-rgb),.18);color:var(--gold2);margin-inline-start:8px;vertical-align:middle;font-weight:700}
+  .hint.warn{color:var(--warn)}
+  .tab.adm.act{box-shadow:0 4px 18px rgba(var(--acc-rgb),.4)}
+  .st.yield{color:#7dc0ff}
+  @media(max-width:520px){.thms{gap:6px}.thm{padding:10px 4px}.thm svg{width:42px;height:42px}}
 </style>
 </head>
 <body>
@@ -1409,6 +1559,12 @@ const PAGE = `<!doctype html>
     <symbol id="i-pick" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 6l12 12M18 6 6 18"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
+    <linearGradient id="fMetal" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4faff"/><stop offset=".5" stop-color="#8fbfff"/><stop offset="1" stop-color="#25579f"/></linearGradient>
+    <radialGradient id="fEye" cx="50%" cy="50%" r="60%"><stop offset="0" stop-color="#fff3b0"/><stop offset=".5" stop-color="#ffb800"/><stop offset="1" stop-color="#a85a00"/></radialGradient>
+    <linearGradient id="vWing" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8a0c24"/><stop offset="1" stop-color="#25030a"/></linearGradient>
+    <linearGradient id="vBone" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff3ee"/><stop offset="1" stop-color="#9b8678"/></linearGradient>
+    <radialGradient id="vRed" cx="50%" cy="40%" r="60%"><stop offset="0" stop-color="#ff8fa0"/><stop offset=".5" stop-color="#e0123a"/><stop offset="1" stop-color="#4a0010"/></radialGradient>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5l-8-3zM9 12l2 2 4-4"/></symbol>
     <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
     <symbol id="i-users" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
     <symbol id="i-gear" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
@@ -1418,8 +1574,8 @@ const PAGE = `<!doctype html>
 
 <div id="splash">
   <div class="in">
-    <svg class="eye" style="margin:auto"><use href="#dragonEye"/></svg>
-    <div class="word"><span style="animation-delay:.55s">D</span><span style="animation-delay:.65s">R</span><span style="animation-delay:.75s">A</span><span style="animation-delay:.85s">C</span><span style="animation-delay:.95s">O</span></div>
+    <svg class="eye" style="margin:auto" viewBox="0 0 100 100"></svg>
+    <div class="word" id="spWord"></div>
     <div class="line"></div>
   </div>
 </div>
@@ -1429,9 +1585,9 @@ const PAGE = `<!doctype html>
   <div class="panel"><span class="crn a"></span><span class="crn b"></span>
     <!-- main gate -->
     <div id="lgMain">
-      <svg class="eye"><use href="#dragonEye"/></svg>
-      <div class="gtext">DRACO</div>
-      <div class="tag">CLAN · AFK COMMAND</div>
+      <svg class="eye" viewBox="0 0 100 100"></svg>
+      <div class="gtext" data-brand>FALCON</div>
+      <div class="tag" data-tag>LEGENDARY HUNTER</div>
       <div id="lgDiscord" class="hide">
         <a id="dBtn" href="/auth/discord" class="btn w100 dbtn">دخول بحساب ديسكورد</a>
         <div class="needrole"><span>الدخول للي عندهم رتبة</span><span id="lgRole"></span></div>
@@ -1440,7 +1596,7 @@ const PAGE = `<!doctype html>
       <div id="lgAdmin">
         <div class="ptitle"><i></i>دخول الأدمن</div>
         <input id="pw" type="password" placeholder="كلمة سر الأدمن" autocomplete="current-password" maxlength="200">
-        <button id="loginBtn" class="btn w100 mt">ادخل العرين</button>
+        <button id="loginBtn" class="btn w100 mt">دخول</button>
         <button class="linkbtn hide" id="toDiscord">رجوع لدخول ديسكورد</button>
       </div>
     </div>
@@ -1457,7 +1613,7 @@ const PAGE = `<!doctype html>
     </div>
     <!-- denied -->
     <div id="lgDenied" class="hide denied">
-      <svg class="eye"><use href="#dragonEye"/></svg>
+      <svg class="eye" viewBox="0 0 100 100"></svg>
       <h3>ممنوع الدخول</h3>
       <div class="note" id="dnText"></div>
       <div class="needrole"><span id="dnRole"></span></div>
@@ -1470,8 +1626,8 @@ const PAGE = `<!doctype html>
 <div id="app" class="hide">
   <header class="top">
     <div class="brand">
-      <svg class="eye"><use href="#dragonEye"/></svg>
-      <div><h1 class="gtext">DRACO</h1><div class="tag">AFK COMMAND</div></div>
+      <svg class="eye" viewBox="0 0 100 100"></svg>
+      <div><h1 class="gtext" data-brand>FALCON</h1><div class="tag">AFK COMMAND</div></div>
     </div>
     <div class="stats">
       <div class="stat"><b id="sAcc">0</b><span>الحسابات</span></div>
@@ -1487,10 +1643,10 @@ const PAGE = `<!doctype html>
   </header>
 
   <nav class="tabs" id="tabs">
-    <button class="tab act" data-v="acc"><svg><use href="#i-pick"/></svg>المحاربون</button>
+    <button class="tab act" data-v="acc"><svg><use href="#i-pick"/></svg>الحسابات</button>
     <button class="tab" data-v="log"><svg><use href="#i-list"/></svg>السجل</button>
-    <button class="tab adm" data-v="mem"><svg><use href="#i-users"/></svg>الأعضاء</button>
     <button class="tab" data-v="set"><svg><use href="#i-gear"/></svg>الإعدادات</button>
+    <button class="tab adm" data-v="adm"><svg><use href="#i-shield"/></svg>الأدمن</button>
   </nav>
 
   <!-- ===== accounts view ===== -->
@@ -1498,7 +1654,7 @@ const PAGE = `<!doctype html>
     <div class="layout">
       <aside>
         <div class="panel"><span class="crn a"></span><span class="crn b"></span>
-          <div class="ptitle"><i></i>استدعاء حسابات<small id="limitTxt"></small></div>
+          <div class="ptitle"><i></i>إضافة حسابات<small id="limitTxt"></small></div>
           <textarea id="tk" placeholder="حط توكن، أو أكثر من توكن كل واحد في سطر" maxlength="6000"></textarea>
           <button id="addBtn" class="btn w100 mt"><svg><use href="#i-plus"/></svg>إضافة</button>
         </div>
@@ -1509,7 +1665,7 @@ const PAGE = `<!doctype html>
         </div>
       </aside>
       <section>
-        <div class="sechead">المحاربون</div>
+        <div class="sechead">الحسابات</div>
         <div id="list"></div>
       </section>
     </div>
@@ -1523,52 +1679,19 @@ const PAGE = `<!doctype html>
     </div>
   </div>
 
-  <!-- ===== members view (admin) ===== -->
-  <div class="view hide" id="v-mem">
-    <div class="panel"><span class="crn a"></span><span class="crn b"></span>
-      <div class="ptitle"><i></i>أعضاء الكلان<small id="memCount"></small></div>
-      <div class="rows" id="memRows"></div>
-    </div>
-    <div class="panel adm" style="margin-top:14px"><span class="crn a"></span><span class="crn b"></span>
-      <div class="ptitle"><i></i>المحظورين<small id="banCount"></small></div>
-      <div class="two"><input type="text" id="banId" placeholder="Discord ID للشخص" inputmode="numeric"><input type="text" id="banReason" placeholder="السبب (اختياري)" maxlength="200"></div>
-      <button class="btn danger mt" id="banAdd">حظر</button>
-      <div class="rows mt" id="banRows"></div>
-    </div>
-  </div>
-
-  <!-- ===== settings view ===== -->
+  <!-- ===== settings view (everyone) ===== -->
   <div class="view hide" id="v-set">
     <div class="settings-grid">
-      <div class="panel adm wide" id="gatePanel"><span class="crn a"></span><span class="crn b"></span>
-        <div class="ptitle"><i></i>بوابة الرتبة</div>
-        <div id="oauthState"></div>
-        <div class="field">
-          <label class="lb">الرتب المطلوبة للدخول حالياً (يكفي وحدة منها، اضغط على الرتبة لإزالتها)</label>
-          <div id="curRole"></div>
+      <div class="panel wide"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>المظهر والصوت</div>
+        <div class="thms" id="thmLocal">
+          <button class="thm" data-t="falcon"><svg data-logo-t="falcon"></svg><b>FALCON</b><small>الصقر الأسطوري</small></button>
+          <button class="thm" data-t="draco"><svg data-logo-t="draco"></svg><b>DRACO</b><small>عين التنين</small></button>
+          <button class="thm" data-t="vamp"><svg data-logo-t="vamp"></svg><b>VAMPIRES</b><small>ليل الدم</small></button>
         </div>
-        <div class="field">
-          <label class="lb">اختيار الرتبة: اختر حساب من حساباتك داخل سيرفر الكلان</label>
-          <div class="two"><select id="gAcc"></select><select id="gGuild" disabled><option>السيرفر</option></select></div>
-        </div>
-        <div class="field hide" id="gRolesWrap">
-          <label class="lb">اضغط على الرتب اللي تبيها (تقدر تختار أكثر من وحدة، واضغط مرة ثانية للإزالة)</label>
-          <div class="rolegrid" id="gRoles"></div>
-        </div>
-        <details>
-          <summary>إدخال يدوي بالأرقام (ID)</summary>
-          <div class="two mt"><input type="text" id="gGid" placeholder="Server ID" inputmode="numeric"><input type="text" id="gRid" placeholder="Role ID" inputmode="numeric"></div>
-          <button class="btn ghost mt" id="gManual">إضافة الرتبة</button>
-        </details>
-        <div style="display:flex;gap:8px" class="mt">
-          <button class="btn danger" id="gClear">إلغاء كل الرتب (قفل دخول الأعضاء)</button>
-        </div>
-        <div class="field">
-          <label class="lb">أقصى عدد حسابات لكل عضو</label>
-          <div style="display:flex;gap:8px"><input type="number" id="maxPer" min="0" max="50" style="max-width:120px"><button class="btn ghost" id="maxSave">حفظ</button></div>
-        </div>
+        <div class="hint">الثيم يغيّر الشكل والشعار والأصوات. اختيارك يتحفظ في هذا المتصفح بس.</div>
+        <div class="volrow"><svg style="width:20px;height:20px;color:var(--mut)"><use href="#i-vol"/></svg><input type="range" id="volR" min="0" max="100" step="1" aria-label="مستوى الصوت"><b id="volV" style="min-width:42px;text-align:end"></b></div>
       </div>
-
       <div class="panel"><span class="crn a"></span><span class="crn b"></span>
         <div class="ptitle"><i></i>تنبيهات ديسكورد</div>
         <div class="note" id="whNote">حط رابط Webhook من روم في سيرفرك، ويوصلك تنبيه لما حساب يدخل أو ينطرد أو يخرب توكنه.</div>
@@ -1582,7 +1705,6 @@ const PAGE = `<!doctype html>
 
       <div class="panel" id="secPanel"><span class="crn a"></span><span class="crn b"></span>
         <div class="ptitle"><i></i>الأمان</div>
-        <div id="weakWarn"></div>
         <div id="chPass" class="hide">
           <input type="password" id="cpOld" placeholder="كلمة السر الحالية" maxlength="200">
           <input type="password" id="cpNew" class="mt" placeholder="كلمة السر الجديدة (8 خانات أو أكثر)" maxlength="200">
@@ -1590,7 +1712,69 @@ const PAGE = `<!doctype html>
         </div>
         <button class="btn ghost w100 mt" id="logoutAll">تسجيل خروج من كل الأجهزة</button>
       </div>
+    </div>
+  </div>
 
+  <!-- ===== admin view ===== -->
+  <div class="view hide" id="v-adm">
+    <div class="settings-grid">
+      <div class="panel wide" id="gatePanel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>بوابة الرتب</div>
+        <div id="oauthState"></div>
+        <div class="field">
+          <label class="lb">الرتب المسموح لها بدخول الموقع (أي رتبة منها تكفي)</label>
+          <div id="curRole"></div>
+        </div>
+        <div class="field">
+          <label class="lb">إضافة رتبة: اختر حساب من حساباتك داخل سيرفر الكلان</label>
+          <div class="two"><select id="gAcc"></select><select id="gGuild" disabled><option>السيرفر</option></select></div>
+        </div>
+        <div class="field hide" id="gRolesWrap">
+          <label class="lb">اضغط على الرتبة لإضافتها أو إزالتها</label>
+          <div class="rolegrid" id="gRoles"></div>
+        </div>
+        <details>
+          <summary>إضافة يدوية بالأرقام (ID)</summary>
+          <div class="two mt"><input type="text" id="gGid" placeholder="Server ID" inputmode="numeric"><input type="text" id="gRid" placeholder="Role ID" inputmode="numeric"></div>
+          <button class="btn ghost mt" id="gManual">إضافة</button>
+        </details>
+        <div style="display:flex;gap:8px" class="mt">
+          <button class="btn danger" id="gClear">مسح كل الرتب (قفل دخول الأعضاء)</button>
+        </div>
+        <div class="field">
+          <label class="lb">أقصى عدد حسابات لكل عضو</label>
+          <div style="display:flex;gap:8px"><input type="number" id="maxPer" min="0" max="50" style="max-width:120px"><button class="btn ghost" id="maxSave">حفظ</button></div>
+        </div>
+      </div>
+      <div class="panel wide"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>أعضاء الكلان<small id="memCount"></small></div>
+        <div class="rows" id="memRows"></div>
+      </div>
+      <div class="panel wide"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>المحظورين<small id="banCount"></small></div>
+        <div class="two"><input type="text" id="banId" placeholder="Discord ID للشخص" inputmode="numeric"><input type="text" id="banReason" placeholder="السبب (اختياري)" maxlength="200"></div>
+        <button class="btn danger mt" id="banAdd">حظر</button>
+        <div class="rows mt" id="banRows"></div>
+      </div>
+      <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>كلمة سر الأدمن</div>
+        <div id="weakWarn"></div>
+        <input type="password" id="apOld" placeholder="كلمة السر الحالية" maxlength="200" autocomplete="current-password">
+        <input type="password" id="apNew" class="mt" placeholder="كلمة السر الجديدة (12 خانة أو أكثر)" maxlength="200" autocomplete="new-password">
+        <input type="password" id="apNew2" class="mt" placeholder="أعد كتابة الجديدة" maxlength="200" autocomplete="new-password">
+        <button class="btn w100 mt" id="apBtn">تغيير كلمة سر الأدمن</button>
+        <div class="hint">تنحفظ في الموقع نفسه (مشفرة)، وما تحتاج تدخل Railway. بعد ما تغيرها ينطرد أي جهاز ثاني دخل كأدمن. تحتاج Volume على المسار /data عشان ما تضيع.</div>
+        <div class="hint">لو نسيتها: في Railway حط متغير <b>ADMIN_RESET</b> = 1 وسوي Redeploy، ترجع كلمة <b>SITE_PASSWORD</b>، وبعدها احذف المتغير.</div>
+      </div>
+      <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>الثيم الافتراضي للموقع</div>
+        <div class="note">هذا الثيم اللي يشوفه أي واحد ما اختار ثيم لنفسه.</div>
+        <div class="thms mt" id="thmDef">
+          <button class="thm" data-t="falcon"><svg data-logo-t="falcon"></svg><b>FALCON</b><small>الصقر</small></button>
+          <button class="thm" data-t="draco"><svg data-logo-t="draco"></svg><b>DRACO</b><small>التنين</small></button>
+          <button class="thm" data-t="vamp"><svg data-logo-t="vamp"></svg><b>VAMPIRES</b><small>فامبيرز</small></button>
+        </div>
+      </div>
       <div class="panel adm"><span class="crn a"></span><span class="crn b"></span>
         <div class="ptitle"><i></i>نسخة احتياطية</div>
         <div class="note">انسخ هذا النص وحطه في متغير <b>BACKUP</b> في Railway. لو انمسحت البيانات يرجع كل شي: الحسابات والأعضاء والإعدادات. فيه التوكنات، فلا تعطيه لأحد.</div>
@@ -1598,11 +1782,9 @@ const PAGE = `<!doctype html>
           <button id="expBtn" class="btn ghost" style="flex:1">إظهار النص</button>
           <button id="cpyBtn" class="btn ghost hide">نسخ</button>
         </div>
-        <code id="expOut" class="hide mt"></code>
-      </div>
     </div>
   </div>
-  <footer>⟡ DRACO CLAN ⟡</footer>
+  <footer>⟡ <span data-brand>FALCON</span> ⟡</footer>
 </div>
 
 <!-- ================= ROOM PICKER (single + bulk) ================= -->
@@ -1639,7 +1821,11 @@ const PAGE = `<!doctype html>
       <button class="btn ghost icon x" id="aClose"><svg><use href="#i-x"/></svg></button>
     </div>
     <div class="mbody">
-      <div class="ptitle"><i></i>الرجوع التلقائي</div>
+      <div class="ptitle"><i></i>لما تدخل روم بنفسك</div>
+      <label class="swrow"><span class="switch"><input type="checkbox" id="aYield"><i></i></span>البوت يوقف لما تدخل أي روم، ويرجع لرومه أول ما تطلع</label>
+      <div class="hint">البوت يعرف إنك دخلت من جهازك لأن حسابك يدخل الروم من جلسة ثانية. ما يزاحمك ولا يسحبك.</div>
+
+      <div class="ptitle" style="margin-top:22px"><i></i>الرجوع التلقائي</div>
       <label class="swrow"><span class="switch"><input type="checkbox" id="aAuto"><i></i></span>يرجع للروم إذا انطرد أو انسحب</label>
       <div class="field" id="aDelayWrap">
         <label class="lb">يرجع بعد</label>
@@ -1665,7 +1851,7 @@ const PAGE = `<!doctype html>
       </div>
       <div class="field">
         <label class="lb">الحالة المخصصة (Custom Status)</label>
-        <div class="emo"><input type="text" id="aEmoji" placeholder="🐉" maxlength="8"><input type="text" id="aText" placeholder="مثلاً: DRACO 🐉" maxlength="128"></div>
+        <div class="emo"><input type="text" id="aEmoji" placeholder="🦅" maxlength="8"><input type="text" id="aText" placeholder="مثلاً: FALCON 🦅" maxlength="128"></div>
       </div>
 
       <div class="ptitle" style="margin-top:22px"><i></i>الجدولة</div>
@@ -1686,36 +1872,165 @@ const PAGE = `<!doctype html>
 <div id="toasts"></div>
 
 <script>
-/* ================= EMBERS ================= */
-(function(){
+/* ================= THEMES (logo / name / particles / sound) ================= */
+const WING = 'M47 30 L30 22 L12 14 L2 14 L9 22 L1 27 L10 32 L3 40 L14 42 L10 51 L22 50 L21 59 L33 55 L38 66 L47 56Z';
+const WING_L = 'M44 32 L14 20 M44 38 L8 34 M44 44 L12 46 M44 50 L24 54';
+const BATW = 'M56 38 Q72 14 98 20 Q90 28 93 38 Q84 34 80 46 Q74 40 68 54 Q62 46 56 52Z';
+const BATW_L = 'M56 40 L97 21 M56 42 L92 38 M56 44 L80 47 M56 46 L68 54';
+const LOGOS = {
+  falcon:
+    '<g class="wings">' +
+      '<path d="' + WING + '" fill="url(#fMetal)" stroke="#0a1a33" stroke-width="1.2"/><path d="' + WING_L + '" stroke="#0a1a33" stroke-width=".9" opacity=".55" fill="none"/>' +
+      '<g transform="translate(100 0) scale(-1 1)"><path d="' + WING + '" fill="url(#fMetal)" stroke="#0a1a33" stroke-width="1.2"/><path d="' + WING_L + '" stroke="#0a1a33" stroke-width=".9" opacity=".55" fill="none"/></g>' +
+    '</g>' +
+    '<path d="M43 62 L50 92 L57 62 L53 67 L50 80 L47 67Z" fill="url(#fMetal)" stroke="#0a1a33" stroke-width="1"/>' +
+    '<path d="M50 12 C43 12 38 20 39 29 C40 37 45 41 47 48 L50 72 L53 48 C55 41 60 37 61 29 C62 20 57 12 50 12Z" fill="url(#fMetal)" stroke="#0a1a33" stroke-width="1.2"/>' +
+    '<path d="M39 23 L50 26 L61 23" stroke="#0a1a33" fill="none" stroke-width="1.6" stroke-linecap="round"/>' +
+    '<path d="M41 27 Q45 22.5 49 27.5 Q45 30 41 27Z" fill="url(#fEye)" stroke="#0a1a33" stroke-width=".8"/>' +
+    '<path d="M59 27 Q55 22.5 51 27.5 Q55 30 59 27Z" fill="url(#fEye)" stroke="#0a1a33" stroke-width=".8"/>' +
+    '<g class="pupil"><circle cx="45.4" cy="27" r="1.5" fill="#120400"/><circle cx="54.6" cy="27" r="1.5" fill="#120400"/></g>' +
+    '<path d="M42 30 Q43 38 47 42 M58 30 Q57 38 53 42" stroke="#0a1a33" stroke-width="2" fill="none" stroke-linecap="round"/>' +
+    '<path d="M47 32 Q50 31 53 32 Q53 39 50 46 Q47 39 47 32Z" fill="#ffc83a" stroke="#0a1a33" stroke-width=".8"/>',
+  draco:
+    '<g class="spikes"><path d="M50 4 L57 16 L70 9 L71 23 L85 21 L80 34 L94 38 L84 48 L94 58 L80 63 L85 77 L71 75 L70 89 L57 83 L50 96 L43 83 L30 89 L29 75 L15 77 L20 63 L6 58 L16 48 L6 38 L20 34 L15 21 L29 23 L30 9 L43 16 Z" fill="#1a0806" stroke="url(#rim)" stroke-width="2"/></g>' +
+    '<path d="M14 50 Q50 14 86 50 Q50 86 14 50 Z" fill="url(#iris)" stroke="#2a0a04" stroke-width="2.5"/>' +
+    '<g class="pupil"><path d="M50 26 Q58 50 50 74 Q42 50 50 26 Z" fill="#120302"/></g>' +
+    '<ellipse cx="40" cy="40" rx="5" ry="3" fill="#fff" opacity=".55"/>',
+  vamp:
+    '<g class="bat">' +
+      '<path d="' + BATW + '" fill="url(#vWing)" stroke="#ff2f55" stroke-width="1" stroke-linejoin="round"/><path d="' + BATW_L + '" stroke="#1a0207" stroke-width="1" fill="none" opacity=".8"/>' +
+      '<g transform="translate(100 0) scale(-1 1)"><path d="' + BATW + '" fill="url(#vWing)" stroke="#ff2f55" stroke-width="1" stroke-linejoin="round"/><path d="' + BATW_L + '" stroke="#1a0207" stroke-width="1" fill="none" opacity=".8"/></g>' +
+    '</g>' +
+    '<path d="M43 37 L40 18 L48 31Z M57 37 L60 18 L52 31Z" fill="#1b0509" stroke="url(#vBone)" stroke-width="1" stroke-linejoin="round"/>' +
+    '<path d="M44 52 Q50 74 56 52Z" fill="#1b0509" stroke="url(#vBone)" stroke-width="1"/>' +
+    '<ellipse cx="50" cy="44" rx="8.5" ry="10.5" fill="#1b0509" stroke="url(#vBone)" stroke-width="1.2"/>' +
+    '<g class="pupil"><circle cx="46.3" cy="41.5" r="2.1" fill="#ff2f55"/><circle cx="53.7" cy="41.5" r="2.1" fill="#ff2f55"/></g>' +
+    '<path d="M47 50 L48.2 56 L49.6 50Z M50.4 50 L51.8 56 L53 50Z" fill="#fff3ee"/>' +
+    '<path d="M48.2 57 Q46.8 61 48.2 63 Q49.6 61 48.2 57Z" fill="url(#vRed)"/>'
+};
+const INFO = {
+  falcon: { name: 'FALCON', ar: 'فالكون', sub: 'الصقر الأسطوري', tag: 'LEGENDARY HUNTER', color: '#03060d', fav: "%3Cpath d='M50 8 L96 38 L66 36 L50 90 L34 36 L4 38Z' fill='%234da3ff'/%3E" },
+  draco:  { name: 'DRACO', ar: 'دراكو', sub: 'عين التنين', tag: 'CLAN · AFK COMMAND', color: '#060303', fav: "%3Cpath d='M8 50Q50 8 92 50Q50 92 8 50Z' fill='%23f5b041'/%3E%3Cpath d='M50 22Q58 50 50 78Q42 50 50 22Z' fill='%23100'/%3E" },
+  vamp:   { name: 'VAMPIRES', ar: 'فامبيرز', sub: 'ليل الدم', tag: 'NIGHT · BLOOD', color: '#060104', fav: "%3Cpath d='M50 30 L60 8 L58 30 L96 14 L84 44 L70 40 L50 90 L30 40 L16 44 L4 14 L42 30 L40 8Z' fill='%23e0123a'/%3E" },
+};
+const Theme = (function(){
+  let cur = 'falcon', local = null, serverDef = 'falcon';
+  try { const v = localStorage.getItem('fx_theme'); if (INFO[v]) local = v; } catch {}
+  const hooks = [];
+  function eye(){ return '<svg class="eye" viewBox="0 0 100 100" data-lt="' + cur + '">' + LOGOS[cur] + '</svg>'; }
+  function paint(){
+    document.querySelectorAll('svg.eye').forEach((s) => {
+      if (s.dataset.lt === cur) return;
+      s.setAttribute('viewBox', '0 0 100 100'); s.innerHTML = LOGOS[cur]; s.dataset.lt = cur;
+    });
+    document.querySelectorAll('svg[data-logo-t]').forEach((s) => { if (!s.firstChild) { s.setAttribute('viewBox', '0 0 100 100'); s.innerHTML = LOGOS[s.dataset.logoT]; } });
+  }
+  function word(){
+    const w = document.getElementById('spWord'); if (!w) return;
+    w.innerHTML = '';
+    [...INFO[cur].name].forEach((ch, i) => { const sp = document.createElement('span'); sp.textContent = ch; sp.style.animationDelay = (.55 + i * .1) + 's'; w.appendChild(sp); });
+  }
+  function apply(t, opts){
+    if (!INFO[t]) t = 'falcon';
+    const changed = t !== cur;
+    cur = t; const I = INFO[t];
+    document.documentElement.setAttribute('data-theme', t);
+    document.title = I.name;
+    document.querySelectorAll('[data-brand]').forEach((e) => { e.textContent = I.name; });
+    document.querySelectorAll('[data-tag]').forEach((e) => { e.textContent = I.tag; });
+    const m = document.querySelector('meta[name=theme-color]'); if (m) m.setAttribute('content', I.color);
+    const ic = document.querySelector('link[rel=icon]'); if (ic) ic.setAttribute('href', "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E" + I.fav + '%3C/svg%3E');
+    paint(); word();
+    document.querySelectorAll('.thm').forEach((b) => {
+      if (b.dataset.t && b.closest('#thmLocal')) b.classList.toggle('act', b.dataset.t === cur);
+      if (b.dataset.t && b.closest('#thmDef')) b.classList.toggle('act', b.dataset.t === serverDef);
+    });
+    if (changed) hooks.forEach((f) => { try { f(t); } catch {} });
+  }
+  return {
+    get cur(){ return cur; }, get local(){ return local; }, get serverDef(){ return serverDef; },
+    eye, paint, apply, info: INFO, onChange(f){ hooks.push(f); },
+    init(){ apply(local || 'falcon'); },
+    setServerDefault(t){ if (!INFO[t]) return; serverDef = t; if (!local) apply(t); else apply(cur); },
+    setLocal(t){ local = t; try { localStorage.setItem('fx_theme', t); } catch {} apply(t); },
+    clearLocal(){ local = null; try { localStorage.removeItem('fx_theme'); } catch {} apply(serverDef); },
+  };
+})();
+
+/* ================= PARTICLES ================= */
+const FXP = (function(){
   const c = document.getElementById('embers'); const x = c.getContext('2d');
-  let W, H, P = [], burst = [];
+  let W, H, P = [], burst = [], bats = [], batT = 0;
   const size = () => { W = c.width = innerWidth; H = c.height = innerHeight; };
   size(); addEventListener('resize', size);
-  const N = Math.min(80, Math.floor(innerWidth / 13));
-  const spawn = (init) => ({ x: Math.random()*W, y: init ? Math.random()*H : H + 10, r: Math.random()*2 + .5,
-    vy: Math.random()*.6 + .2, vx: (Math.random()-.5)*.3, life: Math.random()*6.28, hue: 12 + Math.random()*32 });
-  for (let i = 0; i < N; i++) P.push(spawn(true));
-  window.emberBurst = function(cx, cy, n){
-    for (let i = 0; i < (n||70); i++) { const a = Math.random()*6.28, s = Math.random()*7 + 2;
-      burst.push({ x: cx, y: cy, vx: Math.cos(a)*s, vy: Math.sin(a)*s - 2, r: Math.random()*2.6 + .8, t: 1, hue: 15 + Math.random()*35 }); }
-  };
-  (function loop(){
-    x.clearRect(0,0,W,H);
-    for (const p of P) {
-      p.y -= p.vy; p.life += .03; p.x += p.vx + Math.sin(p.life)*.3;
-      if (p.y < -10) Object.assign(p, spawn(false));
-      const a = Math.max(0, Math.min(1, p.y / H)) * (.55 + .45*Math.sin(p.life*2));
-      x.beginPath(); x.arc(p.x, p.y, p.r, 0, 6.283);
-      x.fillStyle = 'hsla(' + p.hue + ',100%,60%,' + a + ')';
-      x.shadowColor = 'hsla(' + p.hue + ',100%,55%,1)'; x.shadowBlur = 8; x.fill();
+  const N = () => Math.min(80, Math.floor(innerWidth / 13));
+  const BATP = new Path2D('M0 0 Q-5 -7 -16 -5 Q-11 0 -13 5 Q-6 1 0 7 Q6 1 13 5 Q11 0 16 -5 Q5 -7 0 0Z');
+  function spawn(init){
+    const t = Theme.cur;
+    if (t === 'falcon') {
+      const feather = Math.random() < .12;
+      return { k: feather ? 'f' : 'w', x: init ? Math.random()*W : -60, y: Math.random()*H, len: 20 + Math.random()*60, vx: 1.2 + Math.random()*2.6,
+        vy: (Math.random() - .5)*.25, r: 3 + Math.random()*3, rot: Math.random()*6, life: Math.random()*6, a: .12 + Math.random()*.25 };
     }
-    for (let i = burst.length - 1; i >= 0; i--) { const b = burst[i];
-      b.x += b.vx; b.y += b.vy; b.vx *= .96; b.vy = b.vy*.96 + .08; b.t -= .014;
-      if (b.t <= 0) { burst.splice(i,1); continue; }
+    if (t === 'vamp') {
+      return { k: 'd', x: Math.random()*W, y: init ? Math.random()*H : -20, r: 1 + Math.random()*2, vy: 1.2 + Math.random()*2.4, vx: (Math.random() - .5)*.2, life: Math.random()*6, a: .35 + Math.random()*.45 };
+    }
+    return { k: 'e', x: Math.random()*W, y: init ? Math.random()*H : H + 10, r: Math.random()*2 + .5, vy: Math.random()*.6 + .2, vx: (Math.random() - .5)*.3, life: Math.random()*6.28, hue: 12 + Math.random()*32 };
+  }
+  function reset(){ P = []; for (let i = 0; i < N(); i++) P.push(spawn(true)); burst = []; bats = []; }
+  reset(); Theme.onChange(reset);
+  window.emberBurst = function(cx, cy, n){
+    const t = Theme.cur;
+    for (let i = 0; i < (n || 70); i++) {
+      const a = Math.random()*6.28, s = Math.random()*7 + 2;
+      const hue = t === 'falcon' ? 200 + Math.random()*25 : t === 'vamp' ? 345 + Math.random()*15 : 15 + Math.random()*35;
+      burst.push({ x: cx, y: cy, vx: Math.cos(a)*s, vy: Math.sin(a)*s - (t === 'vamp' ? 0 : 2), r: Math.random()*2.6 + .8, t: 1, hue, l: t === 'falcon' ? 75 : t === 'vamp' ? 42 : 62, g: t === 'falcon' ? .02 : .08 });
+    }
+  };
+  function drawBat(b){
+    x.save(); x.translate(b.x, b.y); x.scale(b.s * b.dir, b.s * (.7 + .3*Math.sin(b.f)));
+    x.fillStyle = 'rgba(30,2,8,' + b.a + ')'; x.shadowColor = 'rgba(255,30,70,.6)'; x.shadowBlur = 6; x.fill(BATP); x.restore();
+  }
+  (function loop(){
+    x.clearRect(0, 0, W, H);
+    for (const p of P) {
+      if (p.k === 'e') {
+        p.y -= p.vy; p.life += .03; p.x += p.vx + Math.sin(p.life)*.3;
+        if (p.y < -10) Object.assign(p, spawn(false));
+        const a = Math.max(0, Math.min(1, p.y / H)) * (.55 + .45*Math.sin(p.life*2));
+        x.beginPath(); x.arc(p.x, p.y, p.r, 0, 6.283);
+        x.fillStyle = 'hsla(' + p.hue + ',100%,60%,' + a + ')'; x.shadowColor = 'hsla(' + p.hue + ',100%,55%,1)'; x.shadowBlur = 8; x.fill();
+      } else if (p.k === 'w') {
+        p.x += p.vx; p.y += p.vy; p.life += .02;
+        if (p.x - p.len > W) Object.assign(p, spawn(false));
+        const g = x.createLinearGradient(p.x - p.len, 0, p.x, 0);
+        g.addColorStop(0, 'rgba(170,210,255,0)'); g.addColorStop(1, 'rgba(210,235,255,' + p.a + ')');
+        x.shadowBlur = 0; x.strokeStyle = g; x.lineWidth = 1; x.beginPath(); x.moveTo(p.x - p.len, p.y); x.lineTo(p.x, p.y + Math.sin(p.life)*2); x.stroke();
+      } else if (p.k === 'f') {
+        p.x += p.vx*.5; p.y += Math.sin(p.life)*.6 + .15; p.rot += .02; p.life += .03;
+        if (p.x > W + 20) Object.assign(p, spawn(false));
+        x.save(); x.translate(p.x, p.y); x.rotate(p.rot + Math.sin(p.life)*.5); x.globalAlpha = .5;
+        x.fillStyle = 'rgba(200,225,255,.7)'; x.shadowColor = 'rgba(90,175,255,.8)'; x.shadowBlur = 6;
+        x.beginPath(); x.ellipse(0, 0, p.r*2.4, p.r*.55, 0, 0, 6.283); x.fill(); x.restore();
+      } else if (p.k === 'd') {
+        p.y += p.vy; p.x += p.vx; p.life += .03;
+        if (p.y > H + 20) Object.assign(p, spawn(false));
+        x.shadowColor = 'rgba(255,30,60,.9)'; x.shadowBlur = 6; x.fillStyle = 'rgba(200,10,40,' + p.a + ')';
+        x.beginPath(); x.moveTo(p.x, p.y - p.r*3.2); x.quadraticCurveTo(p.x + p.r*1.6, p.y, p.x, p.y + p.r*1.2); x.quadraticCurveTo(p.x - p.r*1.6, p.y, p.x, p.y - p.r*3.2); x.fill();
+      }
+    }
+    if (Theme.cur === 'vamp') {
+      if (--batT <= 0 && bats.length < 3) { batT = 260 + Math.random()*420; const dir = Math.random() < .5 ? 1 : -1;
+        bats.push({ x: dir > 0 ? -30 : W + 30, y: 60 + Math.random()*H*.5, vx: dir*(1.6 + Math.random()*1.4), dir, s: .8 + Math.random()*.9, f: 0, ph: Math.random()*6, a: .85 }); }
+      for (let i = bats.length - 1; i >= 0; i--) { const b = bats[i]; b.x += b.vx; b.f += .45; b.ph += .04; b.y += Math.sin(b.ph)*1.1;
+        if (b.x < -60 || b.x > W + 60) { bats.splice(i, 1); continue; } drawBat(b); }
+    }
+    for (let i = burst.length - 1; i >= 0; i--) {
+      const b = burst[i];
+      b.x += b.vx; b.y += b.vy; b.vx *= .96; b.vy = b.vy*.96 + b.g; b.t -= .014;
+      if (b.t <= 0) { burst.splice(i, 1); continue; }
       x.beginPath(); x.arc(b.x, b.y, b.r*b.t + .3, 0, 6.283);
-      x.fillStyle = 'hsla(' + b.hue + ',100%,62%,' + b.t + ')';
-      x.shadowColor = 'hsla(' + b.hue + ',100%,55%,1)'; x.shadowBlur = 12; x.fill();
+      x.fillStyle = 'hsla(' + b.hue + ',100%,' + b.l + '%,' + b.t + ')'; x.shadowColor = 'hsla(' + b.hue + ',100%,55%,1)'; x.shadowBlur = 12; x.fill();
     }
     requestAnimationFrame(loop);
   })();
@@ -1723,12 +2038,16 @@ const PAGE = `<!doctype html>
 
 /* ================= SOUND (generated, no files) ================= */
 const SFX = (function(){
-  let ctx = null, master = null, amb = null, muted = false, lastHover = 0;
-  try { muted = localStorage.getItem('draco_mute') === '1'; } catch {}
+  let ctx = null, master = null, amb = null, muted = false, vol = .8, lastHover = 0;
+  try {
+    muted = (localStorage.getItem('fx_mute') || localStorage.getItem('draco_mute')) === '1';
+    const v = parseFloat(localStorage.getItem('fx_vol')); if (v >= 0 && v <= 1) vol = v;
+  } catch {}
+  const th = () => Theme.cur;
   function ensure(){
     if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return true; }
     const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return false;
-    ctx = new AC(); master = ctx.createGain(); master.gain.value = muted ? 0 : 1;
+    ctx = new AC(); master = ctx.createGain(); master.gain.value = muted ? 0 : vol;
     const comp = ctx.createDynamicsCompressor(); master.connect(comp); comp.connect(ctx.destination);
     return true;
   }
@@ -1736,78 +2055,151 @@ const SFX = (function(){
     const b = ctx.createBuffer(1, ctx.sampleRate*sec, ctx.sampleRate), d = b.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1; return b;
   }
-  function tone(f, t0, dur, type, vol, f2){
+  function tone(f, t0, dur, type, vol2, f2, dest){
     const o = ctx.createOscillator(), g = ctx.createGain();
     o.type = type || 'sine'; o.frequency.setValueAtTime(f, t0);
     if (f2) o.frequency.exponentialRampToValueAtTime(f2, t0 + dur);
-    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(vol, t0 + .012);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(vol2, t0 + .012);
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    o.connect(g); g.connect(master); o.start(t0); o.stop(t0 + dur + .05);
+    o.connect(g); g.connect(dest || master); o.start(t0); o.stop(t0 + dur + .05);
   }
+  function whoosh(t, dur, f0, f1, v, q){
+    const s = ctx.createBufferSource(); s.buffer = noiseBuf(dur + .1); const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = q || 1.2;
+    f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur*.7);
+    const g = ctx.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(v, t + dur*.35); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(master); s.start(t);
+  }
+  function bell(f, t, v, dur){
+    [[1, 1], [2.01, .5], [2.76, .35], [5.4, .15]].forEach(([m, a], i) => tone(f*m, t, dur / (1 + i*.5), 'sine', v*a));
+  }
+  // falcon "kee" scream
+  function kee(t, v, f0, f1, len){
+    const o = ctx.createOscillator(), o2 = ctx.createOscillator(), g = ctx.createGain(), bp = ctx.createBiquadFilter(), lfo = ctx.createOscillator(), lg = ctx.createGain();
+    o.type = 'sawtooth'; o2.type = 'square';
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + len);
+    o2.frequency.setValueAtTime(f0*2.01, t); o2.frequency.exponentialRampToValueAtTime(f1*2.01, t + len);
+    lfo.frequency.value = 34; lg.gain.value = f0*.03; lfo.connect(lg); lg.connect(o.frequency);
+    bp.type = 'bandpass'; bp.frequency.setValueAtTime(f0*1.05, t); bp.frequency.exponentialRampToValueAtTime(f1*1.1, t + len); bp.Q.value = 3.2;
+    const g2 = ctx.createGain(); g2.gain.value = .22; o2.connect(g2); g2.connect(bp); o.connect(bp);
+    g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(v, t + .03); g.gain.setValueAtTime(v, t + len*.55); g.gain.exponentialRampToValueAtTime(.0001, t + len);
+    bp.connect(g); g.connect(master);
+    [o, o2, lfo].forEach((n) => { n.start(t); n.stop(t + len + .05); });
+  }
+  function cry(t, v, n){ for (let i = 0; i < n; i++) kee(t + i*.27, v*(i === n - 1 ? 1 : .8), 3500 - i*80, 2300 - i*60, i === n - 1 ? .5 : .22); }
+
+  let nodes = [], timers = [];
+  const keep = (n) => { nodes.push(n); return n; };
+  function stopAmbient(){
+    if (!amb) return;
+    const out = amb, n = nodes, tm = timers; amb = null; nodes = []; timers = [];
+    tm.forEach((id) => clearTimeout(id));
+    try { out.gain.cancelScheduledValues(ctx.currentTime); out.gain.setTargetAtTime(0, ctx.currentTime, .25); } catch {}
+    setTimeout(() => { n.forEach((s) => { try { s.stop(); } catch {} }); try { out.disconnect(); } catch {} }, 1500);
+  }
+  function loopTimer(fn, min, rnd){ const run = () => { if (!amb) return; fn(); const id = setTimeout(run, min + Math.random()*rnd); timers.push(id); }; const id = setTimeout(run, min + Math.random()*rnd); timers.push(id); }
   function startAmbient(){
     if (amb || !ensure()) return;
-    const t = ctx.currentTime, out = ctx.createGain(); out.gain.setValueAtTime(0, t); out.gain.linearRampToValueAtTime(.16, t + 4);
-    out.connect(master);
-    // deep drone
-    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 180; lp.Q.value = 6; lp.connect(out);
-    const lfo = ctx.createOscillator(), lg = ctx.createGain(); lfo.frequency.value = .07; lg.gain.value = 70; lfo.connect(lg); lg.connect(lp.frequency); lfo.start();
-    [36.7, 36.9, 55.1].forEach((f) => { const o = ctx.createOscillator(), g = ctx.createGain(); o.type = 'sawtooth'; o.frequency.value = f; g.gain.value = .33; o.connect(g); g.connect(lp); o.start(); });
-    // fire bed
-    const n = ctx.createBufferSource(); n.buffer = noiseBuf(4); n.loop = true;
-    const bp = ctx.createBiquadFilter(); bp.type = 'lowpass'; bp.frequency.value = 900;
-    const ng = ctx.createGain(); ng.gain.value = .07; n.connect(bp); bp.connect(ng); ng.connect(out); n.start();
-    // crackles
-    const crack = () => { if (!amb) return;
-      if (!muted) { const tt = ctx.currentTime, s = ctx.createBufferSource(); s.buffer = noiseBuf(.05);
-        const hp = ctx.createBiquadFilter(); hp.type = 'bandpass'; hp.frequency.value = 1500 + Math.random()*3500; hp.Q.value = 2;
-        const g = ctx.createGain(); const v = .05 + Math.random()*.12; g.gain.setValueAtTime(v, tt); g.gain.exponentialRampToValueAtTime(.0001, tt + .04 + Math.random()*.05);
-        s.connect(hp); hp.connect(g); g.connect(out); s.start(tt); }
-      setTimeout(crack, 60 + Math.random()*500);
-    };
-    amb = out; crack();
+    const t = ctx.currentTime, out = ctx.createGain(); out.gain.setValueAtTime(0, t); out.gain.linearRampToValueAtTime(.16, t + 4); out.connect(master);
+    amb = out; const T = th();
+    if (T === 'falcon') {
+      const n = keep(ctx.createBufferSource()); n.buffer = noiseBuf(5); n.loop = true;
+      const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 520; bp.Q.value = .6;
+      const lfo = keep(ctx.createOscillator()), lg = ctx.createGain(); lfo.frequency.value = .09; lg.gain.value = 260; lfo.connect(lg); lg.connect(bp.frequency); lfo.start();
+      const gg = ctx.createGain(); gg.gain.value = .55; const lf2 = keep(ctx.createOscillator()), l2g = ctx.createGain(); lf2.frequency.value = .13; l2g.gain.value = .25; lf2.connect(l2g); l2g.connect(gg.gain); lf2.start();
+      n.connect(bp); bp.connect(gg); gg.connect(out); n.start();
+      const hs = keep(ctx.createBufferSource()); hs.buffer = noiseBuf(4); hs.loop = true; const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 3500;
+      const hg = ctx.createGain(); hg.gain.value = .05; hs.connect(hp); hp.connect(hg); hg.connect(out); hs.start();
+      loopTimer(() => { if (!muted) cry(ctx.currentTime, .035, 2 + Math.floor(Math.random()*2)); }, 14000, 18000);
+    } else if (T === 'vamp') {
+      const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 320; lp.Q.value = 3; lp.connect(out);
+      [55, 65.41, 82.41, 110.2].forEach((f, i) => { const o = keep(ctx.createOscillator()), g = ctx.createGain(); o.type = i % 2 ? 'triangle' : 'sawtooth'; o.frequency.value = f; g.gain.value = .22; o.connect(g); g.connect(lp); o.start(); });
+      const lfo = keep(ctx.createOscillator()), lg = ctx.createGain(); lfo.frequency.value = .06; lg.gain.value = 120; lfo.connect(lg); lg.connect(lp.frequency); lfo.start();
+      const beat = () => { if (muted) return; const tt = ctx.currentTime; tone(62, tt, .16, 'sine', .55, 38, out); tone(58, tt + .24, .18, 'sine', .38, 36, out); };
+      const hb = setInterval(beat, 1500); timers.push(hb); nodes.push({ stop(){ clearInterval(hb); } });
+      loopTimer(() => { if (!muted) tone(1500 + Math.random()*400, ctx.currentTime, .12, 'sine', .05, 520, out); }, 3000, 6000);
+    } else {
+      const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 180; lp.Q.value = 6; lp.connect(out);
+      const lfo = keep(ctx.createOscillator()), lg = ctx.createGain(); lfo.frequency.value = .07; lg.gain.value = 70; lfo.connect(lg); lg.connect(lp.frequency); lfo.start();
+      [36.7, 36.9, 55.1].forEach((f) => { const o = keep(ctx.createOscillator()), g = ctx.createGain(); o.type = 'sawtooth'; o.frequency.value = f; g.gain.value = .33; o.connect(g); g.connect(lp); o.start(); });
+      const n = keep(ctx.createBufferSource()); n.buffer = noiseBuf(4); n.loop = true;
+      const bp = ctx.createBiquadFilter(); bp.type = 'lowpass'; bp.frequency.value = 900;
+      const ng = ctx.createGain(); ng.gain.value = .07; n.connect(bp); bp.connect(ng); ng.connect(out); n.start();
+      const crack = () => { if (!amb) return;
+        if (!muted) { const tt = ctx.currentTime, s = ctx.createBufferSource(); s.buffer = noiseBuf(.05);
+          const hp = ctx.createBiquadFilter(); hp.type = 'bandpass'; hp.frequency.value = 1500 + Math.random()*3500; hp.Q.value = 2;
+          const g = ctx.createGain(); const v = .05 + Math.random()*.12; g.gain.setValueAtTime(v, tt); g.gain.exponentialRampToValueAtTime(.0001, tt + .04 + Math.random()*.05);
+          s.connect(hp); hp.connect(g); g.connect(out); s.start(tt); }
+        const id = setTimeout(crack, 60 + Math.random()*500); timers.push(id);
+      };
+      crack();
+    }
   }
+  Theme.onChange(() => { if (amb) { stopAmbient(); setTimeout(startAmbient, 300); } });
+
+  const ok = () => !muted && ensure();
   const api = {
-    get muted(){ return muted; },
+    get muted(){ return muted; }, get vol(){ return vol; },
     unlock(){ ensure(); },
     toggle(){
-      muted = !muted; try { localStorage.setItem('draco_mute', muted ? '1' : '0'); } catch {}
-      if (ensure()) { master.gain.setTargetAtTime(muted ? 0 : 1, ctx.currentTime, .08); if (!muted) startAmbient(); }
+      muted = !muted; try { localStorage.setItem('fx_mute', muted ? '1' : '0'); } catch {}
+      if (ensure()) { master.gain.setTargetAtTime(muted ? 0 : vol, ctx.currentTime, .08); if (!muted) startAmbient(); }
       return muted;
     },
+    setVol(v){ vol = Math.max(0, Math.min(1, v)); try { localStorage.setItem('fx_vol', String(vol)); } catch {}
+      if (ensure() && !muted) master.gain.setTargetAtTime(vol, ctx.currentTime, .05); },
     ambient(){ if (!muted) startAmbient(); },
     hover(){ if (muted || !ctx) return; const n = performance.now(); if (n - lastHover < 60) return; lastHover = n;
-      tone(1900, ctx.currentTime, .05, 'sine', .025); },
-    click(){ if (muted || !ensure()) return; const t = ctx.currentTime;
-      tone(620, t, .25, 'triangle', .09); tone(1247, t, .18, 'sine', .04); tone(1873, t, .12, 'sine', .025); },
-    toggleSw(on){ if (muted || !ensure()) return; const t = ctx.currentTime; tone(on ? 700 : 500, t, .08, 'square', .03, on ? 1200 : 300); },
-    open(){ if (muted || !ensure()) return; const t = ctx.currentTime;
-      const s = ctx.createBufferSource(); s.buffer = noiseBuf(.6); const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 1.2;
-      f.frequency.setValueAtTime(300, t); f.frequency.exponentialRampToValueAtTime(2600, t + .35);
-      const g = ctx.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.18, t + .12); g.gain.exponentialRampToValueAtTime(.0001, t + .5);
-      s.connect(f); f.connect(g); g.connect(master); s.start(t); },
-    success(){ if (muted || !ensure()) return; const t = ctx.currentTime;
-      [293.7, 349.2, 440, 587.3].forEach((f, i) => { tone(f, t + i*.09, .9, 'triangle', .08); tone(f*2, t + i*.09, .5, 'sine', .025); }); },
-    error(){ if (muted || !ensure()) return; const t = ctx.currentTime; tone(150, t, .35, 'sawtooth', .08, 70); tone(110, t + .1, .4, 'sine', .1, 55); },
-    roar(){ if (muted || !ensure()) return; const t = ctx.currentTime;
-      // growl body
-      const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.setValueAtTime(95, t); o.frequency.linearRampToValueAtTime(140, t + .35); o.frequency.exponentialRampToValueAtTime(42, t + 2);
-      const am = ctx.createOscillator(), amg = ctx.createGain(); am.frequency.value = 28; amg.gain.value = .5; am.connect(amg);
-      const og = ctx.createGain(); og.gain.setValueAtTime(.0001, t); og.gain.exponentialRampToValueAtTime(.35, t + .25); og.gain.exponentialRampToValueAtTime(.0001, t + 2.1);
-      amg.connect(og.gain);
-      const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(600, t); lp.frequency.exponentialRampToValueAtTime(200, t + 2);
-      o.connect(lp); lp.connect(og); og.connect(master); o.start(t); am.start(t); o.stop(t + 2.2); am.stop(t + 2.2);
-      // breath / fire
-      const s = ctx.createBufferSource(); s.buffer = noiseBuf(2.2);
-      const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = .8; bp.frequency.setValueAtTime(1800, t); bp.frequency.exponentialRampToValueAtTime(350, t + 2);
-      const sg = ctx.createGain(); sg.gain.setValueAtTime(.0001, t); sg.gain.exponentialRampToValueAtTime(.4, t + .3); sg.gain.exponentialRampToValueAtTime(.0001, t + 2.1);
-      s.connect(bp); bp.connect(sg); sg.connect(master); s.start(t);
-      // impact
-      tone(70, t, .9, 'sine', .45, 30);
+      const T = th(); tone(T === 'vamp' ? 700 : T === 'falcon' ? 2600 : 1900, ctx.currentTime, .05, 'sine', .025); },
+    click(){ if (!ok()) return; const t = ctx.currentTime, T = th();
+      if (T === 'falcon') { tone(1760, t, .09, 'sine', .08, 2500); tone(880, t, .14, 'triangle', .05); whoosh(t, .12, 2000, 5000, .03, 2); }
+      else if (T === 'vamp') { bell(330, t, .1, .7); tone(110, t, .25, 'sine', .12, 70); }
+      else { tone(620, t, .25, 'triangle', .09); tone(1247, t, .18, 'sine', .04); tone(1873, t, .12, 'sine', .025); } },
+    toggleSw(on){ if (!ok()) return; const t = ctx.currentTime, T = th();
+      if (T === 'vamp') tone(on ? 330 : 220, t, .12, 'triangle', .06, on ? 440 : 160);
+      else tone(on ? 700 : 500, t, .08, T === 'falcon' ? 'sine' : 'square', .03, on ? 1200 : 300); },
+    open(){ if (!ok()) return; const t = ctx.currentTime, T = th();
+      if (T === 'falcon') { whoosh(t, .45, 500, 4200, .16, 1.6); }
+      else if (T === 'vamp') { const o = ctx.createOscillator(), g = ctx.createGain(), f = ctx.createBiquadFilter(); o.type = 'sawtooth'; o.frequency.setValueAtTime(60, t); o.frequency.linearRampToValueAtTime(95, t + .5);
+        f.type = 'lowpass'; f.frequency.value = 500; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.12, t + .15); g.gain.exponentialRampToValueAtTime(.0001, t + .55); o.connect(f); f.connect(g); g.connect(master); o.start(t); o.stop(t + .6); }
+      else whoosh(t, .5, 300, 2600, .18, 1.2); },
+    success(){ if (!ok()) return; const t = ctx.currentTime, T = th();
+      if (T === 'falcon') { whoosh(t, .3, 800, 4000, .08, 2); [660, 880, 1320, 1760].forEach((f, i) => { tone(f, t + .06 + i*.07, .5, 'triangle', .06); }); }
+      else if (T === 'vamp') { [440, 523.3, 659.3].forEach((f, i) => bell(f, t + i*.14, .07, 1.6)); }
+      else [293.7, 349.2, 440, 587.3].forEach((f, i) => { tone(f, t + i*.09, .9, 'triangle', .08); tone(f*2, t + i*.09, .5, 'sine', .025); }); },
+    error(){ if (!ok()) return; const t = ctx.currentTime, T = th();
+      if (T === 'vamp') { tone(233, t, .5, 'sawtooth', .06, 200); tone(247, t, .5, 'sawtooth', .06, 210); tone(55, t, .6, 'sine', .15); }
+      else if (T === 'falcon') { tone(260, t, .3, 'sawtooth', .07, 120); tone(130, t + .08, .35, 'sine', .1, 70); }
+      else { tone(150, t, .35, 'sawtooth', .08, 70); tone(110, t + .1, .4, 'sine', .1, 55); } },
+    hero(){ if (!ok()) return; const t = ctx.currentTime, T = th();
+      if (T === 'falcon') {
+        whoosh(t, .8, 200, 3400, .3, 1);
+        whoosh(t + .15, .6, 150, 2600, .15, 1.5);
+        cry(t + .5, .16, 4);
+        tone(180, t + .4, 1.4, 'sine', .12, 90);
+      } else if (T === 'vamp') {
+        bell(98, t, .3, 4); bell(147, t + .02, .15, 3.5);
+        tone(62, t + .1, .18, 'sine', .6, 38); tone(58, t + .36, .2, 'sine', .45, 36);
+        for (let i = 0; i < 3; i++) { const tt = t + 1 + i*.22; tone(5200, tt, .16, 'sawtooth', .035, 8800); tone(7300, tt, .12, 'sine', .03, 3600); }
+        whoosh(t + .9, .8, 4000, 9000, .05, 3);
+      } else {
+        const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.setValueAtTime(95, t); o.frequency.linearRampToValueAtTime(140, t + .35); o.frequency.exponentialRampToValueAtTime(42, t + 2);
+        const am = ctx.createOscillator(), amg = ctx.createGain(); am.frequency.value = 28; amg.gain.value = .5; am.connect(amg);
+        const og = ctx.createGain(); og.gain.setValueAtTime(.0001, t); og.gain.exponentialRampToValueAtTime(.35, t + .25); og.gain.exponentialRampToValueAtTime(.0001, t + 2.1);
+        amg.connect(og.gain);
+        const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(600, t); lp.frequency.exponentialRampToValueAtTime(200, t + 2);
+        o.connect(lp); lp.connect(og); og.connect(master); o.start(t); am.start(t); o.stop(t + 2.2); am.stop(t + 2.2);
+        const s = ctx.createBufferSource(); s.buffer = noiseBuf(2.2);
+        const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = .8; bp.frequency.setValueAtTime(1800, t); bp.frequency.exponentialRampToValueAtTime(350, t + 2);
+        const sg = ctx.createGain(); sg.gain.setValueAtTime(.0001, t); sg.gain.exponentialRampToValueAtTime(.4, t + .3); sg.gain.exponentialRampToValueAtTime(.0001, t + 2.1);
+        s.connect(bp); bp.connect(sg); sg.connect(master); s.start(t);
+        tone(70, t, .9, 'sine', .45, 30);
+      }
     },
   };
+  api.roar = api.hero;
   return api;
 })();
-
+Theme.init();
 
 /* ================= HELPERS ================= */
 const $ = (id) => document.getElementById(id);
@@ -1815,8 +2207,9 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&a
 const ico = (n) => '<svg><use href="#i-' + n + '"/></svg>';
 const safeImg = (u) => /^https:\\/\\/cdn\\.discordapp\\.com\\//.test(u || '') ? u : '';
 const avHtml = (a) => safeImg(a && a.avatar) ? '<img src="' + esc(a.avatar) + '" alt="">' : esc(((a && a.username) || '?')[0].toUpperCase());
-const roleChips = (rs) => rs && rs.length ? rs.map((r) => roleChip(r)).join(' ') : '<span class="muted">ما فيه رتبة محددة</span>';
 const roleChip = (r) => r ? '<span class="rolechip"><i style="background:' + esc(r.color) + ';color:' + esc(r.color) + '"></i><span>' + esc(r.name) + '</span></span>' : '<span class="muted">ما فيه رتبة محددة</span>';
+const roleChips = (rs) => rs && rs.length ? rs.map((r) => roleChip(r)).join(' ') : '<span class="muted">ما فيه رتبة محددة</span>';
+const eyeSvg = () => Theme.eye();
 const pad = (n) => String(n).padStart(2, '0');
 function clock(ms){ const s = Math.floor(ms/1000); return pad(Math.floor(s/3600)) + ':' + pad(Math.floor(s/60)%60) + ':' + pad(s%60); }
 function dur(ms){
@@ -1888,7 +2281,7 @@ $('dBtn').onclick = () => SFX.open();
 
 function loginFx(){
   announceLogin();
-  SFX.roar();
+  SFX.hero();
   $('flash').classList.remove('go'); void $('flash').offsetWidth; $('flash').classList.add('go');
   emberBurst(innerWidth/2, innerHeight/2, 120);
   setTimeout(() => { boot(true); SFX.ambient(); }, 450);
@@ -1940,7 +2333,7 @@ async function showDenied(kind){
     ? 'تم حظرك من الموقع.'
     : kind === 'err'
     ? 'ما قدرنا نتحقق من رتبتك الحين، جرب بعد شوي.'
-    : 'حسابك ما عنده أي رتبة من الرتب المطلوبة، أو إنك مو داخل سيرفر الكلان.';
+    : 'حسابك ما عنده الرتبة المطلوبة، أو إنك مو داخل سيرفر الكلان.';
   $('dnRole').innerHTML = kind !== 'ban' && pub.roles && pub.roles.length ? 'يكفي وحدة من هذي الرتب: ' + roleChips(pub.roles) : '';
   history.replaceState(null, '', '/');
 }
@@ -1966,11 +2359,11 @@ $('tabs').onclick = (e) => {
 function setView(v){
   view = v;
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('act', t.dataset.v === v));
-  ['acc','log','mem','set'].forEach(x => $('v-' + x).classList.toggle('hide', x !== v));
+  ['acc','log','set','adm'].forEach(x => $('v-' + x).classList.toggle('hide', x !== v));
   const el = $('v-' + v); el.classList.remove('view'); void el.offsetWidth; el.classList.add('view');
   if (v === 'log') loadLog();
-  if (v === 'mem') loadMembers();
   if (v === 'set') loadSettings();
+  if (v === 'adm') loadAdmin();
 }
 
 /* ================= ACCOUNTS ================= */
@@ -1979,6 +2372,7 @@ const ST = {
   left:['انطرد (الرجوع التلقائي مقفل)','err'], 'invalid token':['التوكن غير صالح','err'],
 };
 function statusOf(a){
+  if (a.running && a.yielded && a.status === 'connected') return ['أنت داخل روم، البوت واقف', 'mid'];
   if (a.running && a.rejoinAt) return ['يرجع بعد ' + countdown(a.rejoinAt - (Date.now() + serverOff)), 'mid'];
   if (a.status === 'connected' && a.running) return a.inVoice ? ['في الروم','on'] : ['يدخل الروم...','mid'];
   if (a.status === 'connected') return ['متصل','on'];
@@ -2007,7 +2401,7 @@ function render(){
   if (ME && ME.kind === 'member') $('limitTxt').textContent = accs.length + ' / ' + ME.limit;
 
   if (!accs.length) {
-    list.innerHTML = '<div class="panel empty"><svg class="eye"><use href="#dragonEye"/></svg>العرين فاضي. استدعِ أول حساب من خانة الإضافة.</div>';
+    list.innerHTML = '<div class="panel empty">' + eyeSvg() + 'ما فيه حسابات. أضف أول حساب من خانة الإضافة.</div>';
     tick(); return;
   }
   const emp = list.querySelector('.empty'); if (emp) emp.remove();
@@ -2155,7 +2549,7 @@ function setStep(n){
   if (n === 0) { $('mJoinT').textContent = 'التالي (' + pk.sel.size + ')'; $('mJoin').disabled = !pk.sel.size; }
   else { $('mJoinT').textContent = pk.bulk ? 'دخّل ' + pk.sel.size + ' حساب' : 'ادخل الروم'; $('mJoin').disabled = !(pk.guild && pk.channel); }
 }
-function loading(){ $('mGrid').innerHTML = '<div class="loading"><svg class="eye"><use href="#dragonEye"/></svg></div>'; }
+function loading(){ $('mGrid').innerHTML = '<div class="loading">' + eyeSvg() + '</div>'; }
 function emptyMsg(t, err){ $('mGrid').innerHTML = '<div class="loading" style="color:' + (err ? '#ff6b5b' : 'var(--mut)') + '">' + esc(t) + '</div>'; }
 
 function drawAccs(){
@@ -2291,7 +2685,7 @@ let ac = null;
 function openAcc(a){
   ac = { id: a.id, presence: a.presence };
   $('aAv').innerHTML = avHtml(a); $('aName').textContent = a.username;
-  $('aAuto').checked = a.autoRejoin; $('aDv').value = a.rejoinDelay.v; $('aDu').value = a.rejoinDelay.u;
+  $('aYield').checked = a.yieldToMe !== false; $('aAuto').checked = a.autoRejoin; $('aDv').value = a.rejoinDelay.v; $('aDu').value = a.rejoinDelay.u;
   $('aDelayWrap').classList.toggle('hide', !a.autoRejoin);
   $('aEmoji').value = a.customEmoji || ''; $('aText').value = a.customText || '';
   $('aSch').checked = !!(a.schedule && a.schedule.on);
@@ -2307,6 +2701,7 @@ function closeAcc(){ $('amodal').classList.remove('open'); ac = null; }
 $('aPres').onclick = (e) => { const b = e.target.closest('button'); if (!b || !ac) return; SFX.toggleSw(true); ac.presence = b.dataset.p; markPres(); };
 $('aPresets').onclick = (e) => { const c = e.target.closest('.chip'); if (!c) return; SFX.toggleSw(true); $('aDv').value = c.dataset.v; $('aDu').value = c.dataset.u; markPresets(); };
 $('aDv').oninput = $('aDu').onchange = markPresets;
+$('aYield').onchange = () => SFX.toggleSw($('aYield').checked);
 $('aAuto').onchange = () => { SFX.toggleSw($('aAuto').checked); $('aDelayWrap').classList.toggle('hide', !$('aAuto').checked); };
 $('aSch').onchange = () => { SFX.toggleSw($('aSch').checked); $('aSchWrap').classList.toggle('hide', !$('aSch').checked); };
 $('aClose').onclick = $('aCancel').onclick = () => { SFX.click(); closeAcc(); };
@@ -2314,7 +2709,7 @@ document.querySelector('#amodal .bd').onclick = closeAcc;
 $('aSave').onclick = async () => {
   if (!ac) return;
   const body = {
-    autoRejoin: $('aAuto').checked,
+    autoRejoin: $('aAuto').checked, yieldToMe: $('aYield').checked,
     rejoinDelay: { v: parseInt($('aDv').value, 10) || 5, u: $('aDu').value },
     presence: ac.presence, customEmoji: $('aEmoji').value, customText: $('aText').value,
     schedule: { on: $('aSch').checked, start: $('aStart').value, end: $('aEnd').value },
@@ -2342,7 +2737,7 @@ $('addBtn').onclick = async () => {
 };
 
 /* ================= LOG ================= */
-const EV_ICON = { join: '🟢', rejoin: '🔁', kick: '🔴', token: '⛔', moved: '🟠', sched: '⏰', role: '🛡️', info: 'ℹ️' };
+const EV_ICON = { join: '🟢', rejoin: '🔁', kick: '🔴', token: '⛔', moved: '🟠', sched: '⏰', role: '🛡️', info: 'ℹ️', yield: '🤝', back: '↩️' };
 async function loadLog(){
   try {
     const ev = await call('/api/events');
@@ -2412,52 +2807,84 @@ $('banAdd').onclick = async () => {
 
 /* ================= SETTINGS ================= */
 let gsel = null;
-let curGate = { guildId: '', guildName: '', roles: [] };
-function renderCurRoles(){
-  const el = $('curRole');
-  if (!curGate.roles.length) { el.innerHTML = '<span class="muted">ما فيه رتب، يعني دخول الأعضاء مقفل</span>'; return; }
-  el.innerHTML = '';
-  curGate.roles.forEach(r => {
-    const tmp = document.createElement('div'); tmp.innerHTML = roleChip({ name: r.name || r.id, color: r.hex });
-    const chip = tmp.firstChild; chip.title = 'اضغط للإزالة'; chip.style.cursor = 'pointer';
-    chip.onclick = async () => {
-      if (!confirm('تشيل الرتبة "' + (r.name || r.id) + '" من رتب الدخول؟')) return;
-      await saveGate(curGate.roles.filter(x => x.id !== r.id), curGate.guildId, curGate.guildName);
-    };
-    el.appendChild(chip); el.appendChild(document.createTextNode(' '));
-  });
-  if (curGate.guildName) { const sp = document.createElement('span'); sp.className = 'muted'; sp.textContent = 'في ' + curGate.guildName; el.appendChild(sp); }
-}
-async function saveGate(roles, gid, gname){
-  try {
-    await call('/api/admin/settings', { gate: { guildId: gid, guildName: gname, roles: roles.map(r => ({ id: r.id, name: r.name, color: r.color })) } });
-    const s = await call('/api/admin/settings'); curGate = s.gate; renderCurRoles();
-    SFX.success(); toast('تم الحفظ', 'ok');
-    return true;
-  } catch (e) { if (e.message) toast(e.message, 'bad'); return false; }
-}
+
+/* ================= SETTINGS (everyone) ================= */
 async function loadSettings(){
-  // webhook (everyone)
   try { const w = await call('/api/webhook'); $('whUrl').value = w.url || ''; } catch {}
   $('whNote').textContent = ME.kind === 'admin'
     ? 'هذا الويب هوك العام: يوصله تنبيه عن كل الحسابات وكل الأعضاء، ويوصله تنبيه لما أحد يدخل كأدمن.'
     : 'حط رابط Webhook من روم خاص فيك، ويوصلك تنبيه لما حساباتك تدخل أو تنطرد أو يخرب توكنها.';
-  if (ME.kind !== 'admin') { $('weakWarn').innerHTML = ''; return; }
+  Theme.apply(Theme.cur);
+  $('volR').value = Math.round(SFX.vol * 100); $('volV').textContent = Math.round(SFX.vol * 100) + '%';
+}
+$('thmLocal').onclick = (e) => {
+  const b = e.target.closest('.thm'); if (!b) return;
+  Theme.setLocal(b.dataset.t); SFX.hero(); emberBurst(innerWidth/2, innerHeight/2, 80); toast('تم تغيير الثيم: ' + Theme.info[b.dataset.t].name, 'ok');
+};
+$('volR').oninput = () => { SFX.setVol($('volR').value / 100); $('volV').textContent = $('volR').value + '%'; };
+$('volR').onchange = () => SFX.click();
+
+/* ================= ADMIN TAB ================= */
+let gate = { guildId: '', guildName: '', roles: [] };
+async function saveGate(g, msg){
+  await call('/api/admin/settings', { gate: { guildId: g.guildId, guildName: g.guildName, roles: g.roles.map(r => ({ id: r.id, name: r.name, color: r.color })) } });
+  SFX.success(); toast(msg || 'تم الحفظ', 'ok'); loadAdmin();
+}
+function drawGate(){
+  const el = $('curRole'); el.innerHTML = '';
+  if (!gate.roles.length) { el.innerHTML = '<span class="muted">ما فيه رتب، يعني دخول الأعضاء مقفل</span>'; return; }
+  gate.roles.forEach(r => {
+    const c = document.createElement('span'); c.className = 'rolechip';
+    c.innerHTML = '<i style="background:' + esc(r.hex) + ';color:' + esc(r.hex) + '"></i><span>' + esc(r.name || r.id) + '</span><button class="rm" title="إزالة">×</button>';
+    c.querySelector('.rm').onclick = async () => {
+      try { await saveGate({ ...gate, roles: gate.roles.filter(x => x.id !== r.id) }, 'تمت إزالة الرتبة'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+    };
+    el.appendChild(c);
+  });
+  if (gate.guildName) { const s = document.createElement('span'); s.className = 'muted'; s.textContent = 'في ' + gate.guildName; el.appendChild(s); }
+}
+async function addRole(gid, gname, r){
+  let g = { ...gate };
+  if (g.guildId && g.guildId !== gid && g.roles.length) {
+    if (!confirm('الرتب الحالية من سيرفر ثاني. تبدلها برتبة هذا السيرفر؟')) return;
+    g = { guildId: gid, guildName: gname, roles: [] };
+  }
+  g.guildId = gid; g.guildName = gname || g.guildName;
+  if (g.roles.some(x => x.id === r.id)) g.roles = g.roles.filter(x => x.id !== r.id);
+  else g.roles = g.roles.concat([r]);
+  try { await saveGate(g, 'تم تحديث الرتب'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+}
+async function loadAdmin(){
+  if (!ME || ME.kind !== 'admin') return;
+  loadMembers();
   try {
     const s = await call('/api/admin/settings');
-    $('weakWarn').innerHTML = s.weakPass ? '<div class="callout">⚠️ كلمة سر الأدمن (SITE_PASSWORD) قصيرة. غيّرها في Railway لكلمة 12 خانة أو أكثر، فيها حروف وأرقام ورموز.</div>' : '<div class="callout ok">✓ كلمة سر الأدمن قوية.</div>';
+    gate = { guildId: s.gate.guildId, guildName: s.gate.guildName, roles: s.gate.roles };
+    $('weakWarn').innerHTML = s.weakPass ? '<div class="callout">⚠️ كلمة سر الأدمن قصيرة. غيّرها من هنا لكلمة 12 خانة أو أكثر.</div>' : '<div class="callout ok">✓ كلمة سر الأدمن قوية' + (s.adminCustom ? ' (محفوظة في الموقع).' : '.') + '</div>';
     $('oauthState').innerHTML = s.oauth
       ? '<div class="callout ok">✓ دخول ديسكورد مفعّل.</div>'
-      : '<div class="callout">دخول ديسكورد مو مفعّل للحين. لازم تضيف <code>DISCORD_CLIENT_ID</code> و <code>DISCORD_CLIENT_SECRET</code> في Railway، وتحط رابط الـ Redirect هذا في إعدادات تطبيقك في Discord Developer Portal:' +
+      : '<div class="callout">دخول ديسكورد مو مفعّل للحين. لازم تضيف <code>DISCORD_CLIENT_ID</code> و <code>DISCORD_CLIENT_SECRET</code> في Railway، وتحط رابط الـ Redirect هذا في Discord Developer Portal:' +
         '<div class="copyline"><code id="cbUrl">' + esc(s.callback) + '</code><button class="btn ghost" id="cbCopy">نسخ</button></div></div>';
     const cb = $('cbCopy'); if (cb) cb.onclick = () => copyText(s.callback);
-    curGate = s.gate; renderCurRoles();
+    drawGate();
     $('maxPer').value = s.maxPerMember;
-    $('gGid').value = s.gate.guildId || ''; $('gRid').value = '';
+    $('gGid').value = s.gate.guildId || '';
+    Theme.setServerDefault(s.theme);
     $('gAcc').innerHTML = '<option value="">اختر حساب</option>' + accs.filter(a => a.status !== 'invalid token').map(a => '<option value="' + esc(a.id) + '">' + esc(a.username) + '</option>').join('');
     $('gGuild').innerHTML = '<option>السيرفر</option>'; $('gGuild').disabled = true; $('gRolesWrap').classList.add('hide');
   } catch {}
 }
+$('thmDef').onclick = async (e) => {
+  const b = e.target.closest('.thm'); if (!b) return;
+  try { await call('/api/admin/settings', { theme: b.dataset.t }); Theme.setServerDefault(b.dataset.t); SFX.success(); toast('تم تحديد الثيم الافتراضي', 'ok'); } catch (er) { if (er.message) toast(er.message, 'bad'); }
+};
+$('apBtn').onclick = async () => {
+  const n = $('apNew').value;
+  if (n.length < 12) return toast('كلمة سر الأدمن لازم تكون 12 خانة أو أكثر', 'bad');
+  if (n !== $('apNew2').value) { SFX.error(); return toast('الكلمتين مو نفس الشي', 'bad'); }
+  try { await call('/api/admin/password', { old: $('apOld').value, new: n }); ['apOld', 'apNew', 'apNew2'].forEach(i => { $(i).value = ''; }); SFX.success(); toast('تم تغيير كلمة سر الأدمن', 'ok'); loadAdmin(); }
+  catch (e) { SFX.error(); if (e.message) toast(e.message, 'bad'); }
+};
 $('gAcc').onchange = async () => {
   const id = $('gAcc').value; $('gRolesWrap').classList.add('hide');
   if (!id) { $('gGuild').disabled = true; return; }
@@ -2476,21 +2903,9 @@ $('gGuild').onchange = async () => {
     const roles = await call('/api/admin/roles?account=' + encodeURIComponent(acc) + '&guild=' + encodeURIComponent(gid));
     $('gRoles').innerHTML = '';
     roles.forEach(r => {
-      const c = document.createElement('span'); c.className = 'rolechip';
+      const c = document.createElement('span'); c.className = 'rolechip' + (gate.roles.some(x => x.id === r.id) ? ' sel' : '');
       c.innerHTML = '<i style="background:' + esc(r.hex) + ';color:' + esc(r.hex) + '"></i><span>' + esc(r.name) + '</span>';
-      if (curGate.guildId === gid && curGate.roles.some(x => x.id === r.id)) c.classList.add('sel');
-      c.onclick = async () => {
-        const same = curGate.guildId === gid;
-        const has = same && curGate.roles.some(x => x.id === r.id);
-        let list;
-        if (has) list = curGate.roles.filter(x => x.id !== r.id);
-        else if (same) list = curGate.roles.concat([{ id: r.id, name: r.name, color: r.color }]);
-        else {
-          if (curGate.roles.length && !confirm('الرتب الحالية من سيرفر ثاني، تبي تستبدلها بهذي؟')) return;
-          list = [{ id: r.id, name: r.name, color: r.color }];
-        }
-        if (await saveGate(list, gid, gname)) c.classList.toggle('sel', !has);
-      };
+      c.onclick = () => addRole(gid, gname, { id: r.id, name: r.name, color: r.color, hex: r.hex });
       $('gRoles').appendChild(c);
     });
     if (!roles.length) $('gRoles').innerHTML = '<span class="muted">ما فيه رتب</span>';
@@ -2499,15 +2914,12 @@ $('gGuild').onchange = async () => {
 $('gManual').onclick = async () => {
   const gid = $('gGid').value.trim(), rid = $('gRid').value.trim();
   if (!/^\\d{5,25}$/.test(gid) || !/^\\d{5,25}$/.test(rid)) return toast('الأرقام غير صحيحة', 'bad');
-  const same = curGate.guildId === gid;
-  if (same && curGate.roles.some(x => x.id === rid)) return toast('الرتبة مضافة من قبل');
-  if (!same && curGate.roles.length && !confirm('الرتب الحالية من سيرفر ثاني، تبي تستبدلها؟')) return;
-  const base = same ? curGate.roles : [];
-  if (await saveGate(base.concat([{ id: rid, name: 'رتبة ' + rid.slice(-4), color: 0 }]), gid, same ? curGate.guildName : '')) $('gRid').value = '';
+  await addRole(gid, gate.guildName, { id: rid, name: 'رتبة ' + rid.slice(-4), color: 0, hex: '#99aab5' });
+  $('gRid').value = '';
 };
 $('gClear').onclick = async () => {
-  if (!confirm('تلغي كل الرتب؟ ما راح يقدر أي عضو يدخل لين تحدد رتب جديدة.')) return;
-  await saveGate([], '', '');
+  if (!confirm('تمسح كل الرتب؟ ما راح يقدر أي عضو يدخل لين تحدد رتب جديدة.')) return;
+  try { await saveGate({ guildId: '', guildName: '', roles: [] }, 'تم المسح'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
 };
 $('maxSave').onclick = async () => {
   try { await call('/api/admin/settings', { maxPerMember: $('maxPer').value }); SFX.success(); toast('تم الحفظ', 'ok'); } catch (e) { if (e.message) toast(e.message, 'bad'); }
@@ -2557,6 +2969,7 @@ async function boot(afterLogin){
 (async () => {
   const qs = new URLSearchParams(location.search);
   const minSplash = new Promise(r => setTimeout(r, 1900));
+  try { const pb = await (await fetch('/api/public', { credentials: 'same-origin' })).json(); if (pb && pb.theme) Theme.setServerDefault(pb.theme); } catch {}
   let ok = false, mode = 'login';
   if (qs.get('step') === 'pass') mode = 'pass';
   else if (qs.get('denied')) mode = 'denied';
