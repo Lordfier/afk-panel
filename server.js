@@ -64,7 +64,7 @@ function inWindow(min, start, end) {
 let accounts = [];
 let members = [];   // {id, username, avatar, passHash, salt, webhook, createdAt, lastLogin, oauth:{access, refresh, exp}, lastCheck}
 const THEMES = ['falcon', 'draco', 'vamp'];
-let settings = { gate: { guildId: '', guildName: '', roles: [] }, maxPerMember: 5, webhook: '', theme: 'falcon', admin: null, bans: [] };
+let settings = { gate: { guildId: '', guildName: '', roles: [] }, maxPerMember: 5, webhook: '', theme: 'falcon', admin: null, bans: [], clan: { name: '', motto: '' }, announcement: null };
 const TAD_MS = 400 * 86400; // long-lived trusted-device cookie, seconds
 let events = [];
 
@@ -424,6 +424,8 @@ function load() {
   delete settings.gate.roleId; delete settings.gate.roleName; delete settings.gate.roleColor;
   if (!Array.isArray(settings.bans)) settings.bans = [];
   if (settings.admin && !Array.isArray(settings.admin.trustedDevices)) settings.admin.trustedDevices = [];
+  settings.clan = Object.assign({ name: '', motto: '' }, settings.clan || {});
+  if (settings.announcement && (!settings.announcement.text || Date.now() - settings.announcement.at > 30 * 86400000)) settings.announcement = null;
   if (!THEMES.includes(settings.theme)) settings.theme = 'falcon';
   if (process.env.ADMIN_RESET === '1' && settings.admin) { settings.admin = null; console.warn('ADMIN_RESET=1: stored admin password cleared. Remove this variable now.'); }
   events = Array.isArray(st.events) ? st.events : [];
@@ -698,7 +700,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---------- public ----------
     if (req.method === 'GET' && p === '/api/public') {
-      return json(res, 200, { discordLogin: OAUTH_ON && settings.gate.roles.length > 0, roles: publicRole(), theme: settings.theme });
+      return json(res, 200, { discordLogin: OAUTH_ON && settings.gate.roles.length > 0, roles: publicRole(), theme: settings.theme, clanName: settings.clan.name, clanMotto: settings.clan.motto });
     }
     if (req.method === 'GET' && p === '/api/pending') {
       const pd = ckz.pend ? pending.get(ckz.pend) : null;
@@ -816,7 +818,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && p === '/api/accounts') {
-      return json(res, 200, { now: Date.now(), who: sess.kind + ':' + sess.id, accounts: visible().map((a) => a.view(isAdmin)) });
+      return json(res, 200, { now: Date.now(), who: sess.kind + ':' + sess.id, accounts: visible().map((a) => a.view(isAdmin)), announcement: settings.announcement, clanName: settings.clan.name, clanMotto: settings.clan.motto });
     }
 
     if (req.method === 'POST' && p === '/api/accounts') {
@@ -879,6 +881,28 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, list.slice(-200).reverse());
     }
 
+    // ---------- leaderboard (aggregate uptime per clan member, no accounts/tokens leaked) ----------
+    if (req.method === 'GET' && p === '/api/leaderboard') {
+      accounts.forEach((a) => a.flushStats());
+      const by = new Map(); // owner -> {name, avatar, ms, isAdmin}
+      for (const a of accounts) {
+        const key = a.owner;
+        if (key !== 'admin') {
+          const m = members.find((x) => x.id === key);
+          if (!m || m.revoked || isBanned(m.id)) continue;
+        }
+        let e = by.get(key);
+        if (!e) {
+          const m = key === 'admin' ? null : members.find((x) => x.id === key);
+          e = { name: key === 'admin' ? 'الأدمن' : (m ? m.username : 'عضو'), avatar: key === 'admin' ? null : (m ? m.avatar : null), ms: 0, isAdmin: key === 'admin' };
+          by.set(key, e);
+        }
+        e.ms += a.stats.totalMs;
+      }
+      const list = [...by.values()].filter((e) => e.ms > 0).sort((x, y) => y.ms - x.ms).slice(0, 30);
+      return json(res, 200, list);
+    }
+
     // ---------- webhook ----------
     if (p === '/api/webhook') {
       if (req.method === 'GET') return json(res, 200, { url: isAdmin ? settings.webhook : (me.webhook || '') });
@@ -907,7 +931,7 @@ const server = http.createServer(async (req, res) => {
           gate: { guildId: settings.gate.guildId, guildName: settings.gate.guildName, roles: settings.gate.roles.map((r) => ({ ...r, hex: roleHex(r.color) })) },
           maxPerMember: settings.maxPerMember, theme: settings.theme, adminCustom: !!(settings.admin && settings.admin.hash),
           oauth: OAUTH_ON, callback: baseUrl(req) + '/auth/callback', tz: TZ, weakPass: weakAdmin(),
-          sessions: sessions.size,
+          sessions: sessions.size, clan: settings.clan, announcement: settings.announcement,
         });
       }
       if (req.method === 'POST' && p === '/api/admin/settings') {
@@ -926,6 +950,19 @@ const server = http.createServer(async (req, res) => {
         }
         if (b.theme !== undefined) { if (!THEMES.includes(b.theme)) return json(res, 400, { error: 'ثيم غير معروف' }); settings.theme = b.theme; }
         if (b.maxPerMember !== undefined) settings.maxPerMember = Math.max(0, Math.min(50, parseInt(b.maxPerMember, 10) || 0));
+        if (b.clan) {
+          settings.clan = { name: String(b.clan.name || '').slice(0, 40), motto: String(b.clan.motto || '').slice(0, 80) };
+          log(null, 'info', 'تم تحديث هوية الكلان', { name: 'الأدمن', webhook: false });
+        }
+        if (b.announcement !== undefined) {
+          if (b.announcement === null) { settings.announcement = null; log(null, 'info', 'تم إلغاء الإعلان العام', { name: 'الأدمن', webhook: false }); }
+          else {
+            const text = String(b.announcement.text || '').trim().slice(0, 300);
+            if (!text) return json(res, 400, { error: 'اكتب نص الإعلان' });
+            settings.announcement = { text, color: ['gold', 'bad', 'ok', 'warn'].includes(b.announcement.color) ? b.announcement.color : 'gold', at: Date.now() };
+            log(null, 'info', 'إعلان عام جديد: ' + text, { name: 'الأدمن', webhook: true });
+          }
+        }
         save();
         return json(res, 200, { ok: true });
       }
@@ -955,10 +992,12 @@ const server = http.createServer(async (req, res) => {
           .map((r) => ({ id: r.id, name: r.name, color: r.color, hex: roleHex(r.color) })));
       }
       if (req.method === 'GET' && p === '/api/admin/members') {
+        accounts.forEach((a) => a.flushStats());
         return json(res, 200, members.map((m) => ({
           id: m.id, username: m.username, avatar: m.avatar, lastLogin: m.lastLogin, revoked: !!m.revoked, banned: isBanned(m.id), hasPass: !!m.passHash,
           accounts: accounts.filter((a) => a.owner === m.id).length,
           live: accounts.filter((a) => a.owner === m.id && a.inVoice).length,
+          totalMs: accounts.filter((a) => a.owner === m.id).reduce((s, a) => s + a.stats.totalMs, 0),
         })));
       }
       const mm = p.match(/^\/api\/admin\/members\/(\d+)(\/reset)?$/);
@@ -1606,6 +1645,39 @@ const PAGE = `<!doctype html>
   #loginsRows .row,#devRows .row{align-items:center}
   .pendbadge{display:inline-block;background:rgba(var(--acc-rgb),.18);color:var(--gold2);font-size:11px;padding:2px 8px;border-radius:99px;margin-inline-start:6px}
   .thisdev{color:var(--ok);font-size:11px;margin-inline-start:6px}
+
+  /* custom clan name override (may be Arabic, not split into letters) */
+  #splash .word.clanword{direction:rtl;letter-spacing:1px;font-family:var(--fd2),'Cairo',sans-serif;font-size:38px}
+  @media(max-width:520px){ #splash .word.clanword{font-size:28px} }
+
+  /* ================= TIER BADGES ================= */
+  .tier{display:inline-block;font-size:11px;font-weight:700;padding:2px 9px;border-radius:99px;border:1px solid;white-space:nowrap}
+  .tier.t0{color:#cd8a4a;border-color:#cd8a4a;background:rgba(205,138,74,.12)}
+  .tier.t1{color:#c7cdd6;border-color:#c7cdd6;background:rgba(199,205,214,.12)}
+  .tier.t2{color:#ffd76b;border-color:#ffd76b;background:rgba(255,215,107,.14)}
+  .tier.t3{color:var(--gold2);border-color:var(--gold);background:rgba(var(--gold-rgb),.16);box-shadow:0 0 10px rgba(var(--gold-rgb),.25)}
+  .tier.t4{color:#fff;border-color:rgba(var(--acc-rgb),.9);background:rgba(var(--acc-rgb),.22);box-shadow:0 0 14px rgba(var(--acc-rgb),.55);animation:tierglow 2s ease-in-out infinite}
+  @keyframes tierglow{50%{box-shadow:0 0 22px rgba(var(--acc-rgb),.85)}}
+
+  /* ================= LEADERBOARD ================= */
+  .lbrow{display:flex;align-items:center;gap:12px;padding:10px 6px;border-bottom:1px solid var(--line)}
+  .lbrow:last-child{border-bottom:0}
+  .lbrank{width:28px;text-align:center;font-family:var(--fd2),'Cairo',sans-serif;font-weight:800;color:var(--mut);flex:none}
+  .lbrow:nth-child(1) .lbrank{color:#ffd76b;font-size:18px}
+  .lbrow:nth-child(2) .lbrank{color:#dfe4ea;font-size:16px}
+  .lbrow:nth-child(3) .lbrank{color:#cd8a4a;font-size:16px}
+  .lbinfo{flex:1;min-width:0}
+  .lbinfo b{display:block;font-size:14px}
+  .lbhrs{font-family:var(--fd2),'Cairo',sans-serif;color:var(--gold2);font-weight:800;flex:none;font-size:13px}
+
+  /* ================= ANNOUNCEMENT BANNER ================= */
+  #announce{display:flex;align-items:center;gap:10px;padding:10px 16px;margin-bottom:12px;border-radius:12px;border:1px solid var(--line2);background:rgba(var(--gold-rgb),.1);color:var(--gold2);font-size:13px;font-weight:700}
+  #announce.bad{border-color:var(--bad);background:rgba(255,64,64,.1);color:#ffb0b0}
+  #announce.ok{border-color:var(--ok);background:rgba(70,224,143,.1);color:#9df0c4}
+  #announce.warn{border-color:var(--warn);background:rgba(255,176,32,.12);color:#ffdd9e}
+  #announce span{flex:1}
+  #announce button{background:none;border:0;color:inherit;font-size:16px;cursor:pointer;opacity:.7;flex:none;padding:0 4px}
+  #announce button:hover{opacity:1}
 </style>
 </head>
 <body>
@@ -1726,8 +1798,11 @@ const PAGE = `<!doctype html>
     </div>
   </header>
 
+  <div id="announce" class="hide"></div>
+
   <nav class="tabs" id="tabs">
     <button class="tab act" data-v="acc"><svg><use href="#i-pick"/></svg>الحسابات</button>
+    <button class="tab" data-v="lead"><svg><use href="#i-users"/></svg>الصدارة</button>
     <button class="tab" data-v="log"><svg><use href="#i-list"/></svg>السجل</button>
     <button class="tab" data-v="set"><svg><use href="#i-gear"/></svg>الإعدادات</button>
     <button class="tab adm" data-v="adm"><svg><use href="#i-shield"/></svg>الأدمن</button>
@@ -1752,6 +1827,14 @@ const PAGE = `<!doctype html>
         <div class="sechead">الحسابات</div>
         <div id="list"></div>
       </section>
+    </div>
+  </div>
+
+  <!-- ===== leaderboard view ===== -->
+  <div class="view hide" id="v-lead">
+    <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+      <div class="ptitle"><i></i>صدارة الكلان<small>حسب إجمالي ساعات التشغيل</small></div>
+      <div id="lbRows"></div>
     </div>
   </div>
 
@@ -1858,6 +1941,28 @@ const PAGE = `<!doctype html>
         <button class="btn w100 mt" id="apBtn">تغيير كلمة سر الأدمن</button>
         <div class="hint">تنحفظ في الموقع نفسه (مشفرة)، وما تحتاج تدخل Railway. بعد ما تغيرها ينطرد أي جهاز ثاني دخل كأدمن. تحتاج Volume على المسار /data عشان ما تضيع.</div>
         <div class="hint">لو نسيتها: في Railway حط متغير <b>ADMIN_RESET</b> = 1 وسوي Redeploy، ترجع كلمة <b>SITE_PASSWORD</b>، وبعدها احذف المتغير.</div>
+      </div>
+      <div class="panel"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>هوية الكلان</div>
+        <div class="note">اسم وشعار خاصين فيك يظهرون بدل اسم الثيم الافتراضي في كل الموقع (اختياري، تقدر تسيبه فاضي ويرجع اسم الثيم).</div>
+        <input type="text" id="clanName" placeholder="اسم الكلان (مثلاً: Draco Clan)" maxlength="40">
+        <input type="text" id="clanMotto" class="mt" placeholder="الشعار/الموتو (مثلاً: AFK COMMAND)" maxlength="80">
+        <button class="btn w100 mt" id="clanSave">حفظ الهوية</button>
+      </div>
+      <div class="panel wide"><span class="crn a"></span><span class="crn b"></span>
+        <div class="ptitle"><i></i>الإعلان العام</div>
+        <div class="note">رسالة تظهر لكل الأعضاء والأدمن أعلى الصفحة لحد ما تلغيها.</div>
+        <textarea id="annText" maxlength="300" placeholder="مثلاً: صيانة الموقع الساعة 2 الليلة"></textarea>
+        <div class="seg mt" id="annColor">
+          <button data-c="gold" class="act"><i style="background:var(--gold)"></i>تنبيه</button>
+          <button data-c="ok"><i style="background:var(--ok)"></i>جيد</button>
+          <button data-c="warn"><i style="background:var(--warn)"></i>تحذير</button>
+          <button data-c="bad"><i style="background:var(--bad)"></i>خطر</button>
+        </div>
+        <div style="display:flex;gap:8px" class="mt">
+          <button class="btn gold" id="annPost" style="flex:1">نشر الإعلان</button>
+          <button class="btn danger" id="annClear">إلغاء الإعلان</button>
+        </div>
       </div>
       <div class="panel"><span class="crn a"></span><span class="crn b"></span>
         <div class="ptitle"><i></i>الثيم الافتراضي للموقع</div>
@@ -2007,8 +2112,24 @@ const INFO = {
   draco:  { name: 'DRACO', ar: 'دراكو', sub: 'عين التنين', tag: 'CLAN · AFK COMMAND', color: '#060303', fav: "%3Cpath d='M8 50Q50 8 92 50Q50 92 8 50Z' fill='%23f5b041'/%3E%3Cpath d='M50 22Q58 50 50 78Q42 50 50 22Z' fill='%23100'/%3E" },
   vamp:   { name: 'VAMPIRES', ar: 'فامبيرز', sub: 'ليل الدم', tag: 'NIGHT · BLOOD', color: '#060104', fav: "%3Cpath d='M50 30 L60 8 L58 30 L96 14 L84 44 L70 40 L50 90 L30 40 L16 44 L4 14 L42 30 L40 8Z' fill='%23e0123a'/%3E" },
 };
+const TIER_NAMES = {
+  falcon: ['صقر فرخ', 'صقر صياد', 'صقر محارب', 'صقر أسطوري', 'إله الصقور'],
+  draco: ['تنين وليد', 'تنين شاب', 'تنين محارب', 'تنين أسطوري', 'تنين خالد'],
+  vamp: ['مصاص دماء مبتدئ', 'مصاص دماء', 'أرستقراطي الدم', 'قديم الدماء', 'أول الدماء'],
+};
+const TIER_HOURS = [0, 10, 50, 200, 1000];
+function tierOf(ms){
+  const h = (ms || 0) / 3600000;
+  let idx = 0; for (let i = 0; i < TIER_HOURS.length; i++) if (h >= TIER_HOURS[i]) idx = i;
+  const names = TIER_NAMES[Theme.cur] || TIER_NAMES.falcon;
+  return { idx, name: names[idx], hours: h, next: idx < 4 ? TIER_HOURS[idx + 1] : null };
+}
+function tierChip(ms, withHours){
+  const t = tierOf(ms);
+  return '<span class="tier t' + t.idx + '" title="' + Math.floor(t.hours) + ' ساعة">' + esc(t.name) + (withHours ? ' · ' + Math.floor(t.hours) + 'س' : '') + '</span>';
+}
 const Theme = (function(){
-  let cur = 'falcon', local = null, serverDef = 'falcon';
+  let cur = 'falcon', local = null, serverDef = 'falcon', clanName = '', clanMotto = '';
   try { const v = localStorage.getItem('fx_theme'); if (INFO[v]) local = v; } catch {}
   const hooks = [];
   function eye(){ return '<svg class="eye" viewBox="0 0 100 100" data-lt="' + cur + '">' + LOGOS[cur] + '</svg>'; }
@@ -2022,6 +2143,13 @@ const Theme = (function(){
   function word(){
     const w = document.getElementById('spWord'); if (!w) return;
     w.innerHTML = '';
+    if (clanName) {
+      // a custom clan name may be Arabic: don't split into letters (breaks Arabic shaping), fade the whole word in instead
+      const sp = document.createElement('span'); sp.textContent = clanName; sp.style.animationDelay = '.55s'; w.appendChild(sp);
+      w.classList.add('clanword');
+      return;
+    }
+    w.classList.remove('clanword');
     [...INFO[cur].name].forEach((ch, i) => { const sp = document.createElement('span'); sp.textContent = ch; sp.style.animationDelay = (.55 + i * .1) + 's'; w.appendChild(sp); });
   }
   function apply(t, opts){
@@ -2029,9 +2157,9 @@ const Theme = (function(){
     const changed = t !== cur;
     cur = t; const I = INFO[t];
     document.documentElement.setAttribute('data-theme', t);
-    document.title = I.name;
-    document.querySelectorAll('[data-brand]').forEach((e) => { e.textContent = I.name; });
-    document.querySelectorAll('[data-tag]').forEach((e) => { e.textContent = I.tag; });
+    document.title = clanName || I.name;
+    document.querySelectorAll('[data-brand]').forEach((e) => { e.textContent = clanName || I.name; });
+    document.querySelectorAll('[data-tag]').forEach((e) => { e.textContent = clanMotto || I.tag; });
     const m = document.querySelector('meta[name=theme-color]'); if (m) m.setAttribute('content', I.color);
     const ic = document.querySelector('link[rel=icon]'); if (ic) ic.setAttribute('href', "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E" + I.fav + '%3C/svg%3E');
     paint(); word();
@@ -2048,6 +2176,8 @@ const Theme = (function(){
     setServerDefault(t){ if (!INFO[t]) return; serverDef = t; if (!local) apply(t); else apply(cur); },
     setLocal(t){ local = t; try { localStorage.setItem('fx_theme', t); } catch {} apply(t); },
     clearLocal(){ local = null; try { localStorage.removeItem('fx_theme'); } catch {} apply(serverDef); },
+    setClan(name, motto){ clanName = name || ''; clanMotto = motto || ''; apply(cur); },
+    get clanName(){ return clanName; },
   };
 })();
 
@@ -2371,6 +2501,7 @@ async function showLogin(){
   lgShow('lgMain');
   let pub = { discordLogin: false };
   try { pub = await call('/api/public'); } catch {}
+  if (pub.clanName !== undefined) Theme.setClan(pub.clanName, pub.clanMotto);
   if (pub.discordLogin) {
     $('lgDiscord').classList.remove('hide'); $('lgAdmin').classList.add('hide'); $('toDiscord').classList.remove('hide');
     $('lgRole').innerHTML = roleChips(pub.roles);
@@ -2479,11 +2610,26 @@ $('tabs').onclick = (e) => {
 function setView(v){
   view = v;
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('act', t.dataset.v === v));
-  ['acc','log','set','adm'].forEach(x => $('v-' + x).classList.toggle('hide', x !== v));
+  ['acc','log','set','adm','lead'].forEach(x => $('v-' + x).classList.toggle('hide', x !== v));
   const el = $('v-' + v); el.classList.remove('view'); void el.offsetWidth; el.classList.add('view');
   if (v === 'log') loadLog();
   if (v === 'set') loadSettings();
   if (v === 'adm') loadAdmin();
+  if (v === 'lead') loadLeaderboard();
+}
+async function loadLeaderboard(){
+  try {
+    const list = await call('/api/leaderboard');
+    $('lbRows').innerHTML = list.length ? '' : '<div class="empty">ما فيه ساعات تشغيل مسجلة بعد</div>';
+    list.forEach((e, i) => {
+      const row = document.createElement('div'); row.className = 'lbrow';
+      row.innerHTML = '<div class="lbrank">' + (i + 1) + '</div>' +
+        '<div class="av" style="width:36px;height:36px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--panel2);font-weight:800">' + (e.isAdmin ? '👑' : avHtml({ username: e.name, avatar: e.avatar })) + '</div>' +
+        '<div class="lbinfo"><b>' + esc(e.name) + '</b>' + tierChip(e.ms) + '</div>' +
+        '<div class="lbhrs">' + Math.floor(e.ms / 3600000) + ' ساعة</div>';
+      $('lbRows').appendChild(row);
+    });
+  } catch {}
 }
 
 /* ================= ACCOUNTS ================= */
@@ -2501,12 +2647,27 @@ function statusOf(a){
 const UNIT_FORMS = { s: ['ثانية','ثانيتين','ثواني'], m: ['دقيقة','دقيقتين','دقائق'], h: ['ساعة','ساعتين','ساعات'], d: ['يوم','يومين','أيام'] };
 function fmtDelay(d){ const f = UNIT_FORMS[d.u] || UNIT_FORMS.s; if (d.v === 1) return f[0]; if (d.v === 2) return f[1]; return d.v + ' ' + (d.v <= 10 ? f[2] : f[0]); }
 
+let lastAnn = null;
+function showAnnounce(ann){
+  const box = $('announce');
+  if (!ann || !ann.text) { box.classList.add('hide'); lastAnn = null; return; }
+  const key = ann.text + '|' + ann.at;
+  if (key === lastAnn) return;
+  lastAnn = key;
+  let dismissed = ''; try { dismissed = localStorage.getItem('fx_ann_dismissed') || ''; } catch {}
+  if (dismissed === key) { box.classList.add('hide'); return; }
+  box.className = ann.color || 'gold';
+  box.innerHTML = '<span>📢 ' + esc(ann.text) + '</span><button id="annX">×</button>';
+  $('annX').onclick = () => { box.classList.add('hide'); try { localStorage.setItem('fx_ann_dismissed', key); } catch {} };
+}
 async function refresh(){
   try {
     const r = await call('/api/accounts');
     // the browser shares one login across tabs: if another tab logged in as someone else, reload
     if (ME && r.who && ME.who && r.who !== ME.who) { location.reload(); return false; }
     accs = r.accounts; fetchedAt = Date.now(); serverOff = r.now - fetchedAt;
+    showAnnounce(r.announcement);
+    if (r.clanName !== undefined) Theme.setClan(r.clanName, r.clanMotto);
     render(); return true;
   } catch { return false; }
 }
@@ -2550,7 +2711,7 @@ function buildCard(a){
     '<div class="in">' +
       '<div class="head">' +
         '<div class="ring"><div class="av">' + avHtml(a) + '</div><span class="pdot"></span></div>' +
-        '<div class="who"><b>' + esc(a.username) + '</b><div class="status"><span class="dot"></span><span class="st"></span></div><div class="cs"></div><div class="ownerw"></div></div>' +
+        '<div class="who"><b>' + esc(a.username) + '</b><div class="status"><span class="dot"></span><span class="st"></span></div><div class="cs"></div><div class="ownerw"></div><div class="tierw"></div></div>' +
         '<button class="del" title="حذف">' + ico('trash') + '</button>' +
       '</div>' +
       '<div class="room">' + ico('spk') + '<div class="txt"><div class="rn"></div><div class="gn"></div></div><div class="eq"><i></i><i></i><i></i></div></div>' +
@@ -2608,6 +2769,7 @@ function updateCard(el, a){
   q('.cs').textContent = (a.customEmoji ? a.customEmoji + ' ' : '') + (a.customText || '');
   q('.cs').classList.toggle('hide', !a.customEmoji && !a.customText);
   q('.ownerw').innerHTML = a.ownerName ? '<span class="owner">' + ico('users') + esc(a.ownerName) + '</span>' : '';
+  q('.tierw').innerHTML = a.stats.totalMs > 0 ? tierChip(a.stats.totalMs) : '';
   q('.rn').textContent = a.target ? (a.target.channelName || a.target.channelId) : 'ما اخترت روم';
   q('.gn').textContent = a.target ? (a.target.guildName || '') : 'اضغط "اختيار روم"';
   el.querySelectorAll('.tg').forEach(tg => {
@@ -2878,6 +3040,7 @@ async function loadMembers(){
     ms.forEach((m, i) => {
       const r = document.createElement('div'); r.className = 'row'; r.style.setProperty('--i', i);
       r.innerHTML = '<div class="av">' + avHtml(m) + '</div><div class="tx"><b>' + esc(m.username || m.id) + '</b>' +
+        (m.totalMs > 0 ? ' ' + tierChip(m.totalMs) : '') +
         (m.banned ? '<span class="pill bad">محظور</span>' : '') + (m.revoked ? '<span class="pill bad">انسحبت رتبته</span>' : '<span class="pill ok">نشط</span>') + (m.hasPass ? '' : '<span class="pill">بدون كلمة سر</span>') +
         '<div class="muted">' + m.accounts + ' حساب · ' + m.live + ' في الرومات' + (m.lastLogin ? ' · آخر دخول ' + esc(when(m.lastLogin)) : '') + '</div></div>' +
         '<div class="acts"><button class="btn ghost rs">تصفير كلمة السر</button><button class="btn danger bn">' + (m.banned ? 'فك الحظر' : 'حظر') + '</button><button class="btn danger dl">حذف</button></div>';
@@ -3017,6 +3180,11 @@ async function loadDevices(){
 async function loadAdmin(){
   if (!ME || ME.kind !== 'admin') return;
   loadMembers(); loadLogins(); loadDevices();
+  try {
+    const s = await call('/api/admin/settings');
+    $('clanName').value = (s.clan && s.clan.name) || ''; $('clanMotto').value = (s.clan && s.clan.motto) || '';
+    if (s.announcement) { $('annText').value = s.announcement.text; document.querySelectorAll('#annColor button').forEach(b => b.classList.toggle('act', b.dataset.c === s.announcement.color)); }
+  } catch {}
   if (!admPoll) admPoll = setInterval(() => { if (view === 'adm') loadLogins(); }, 8000);
   try {
     const s = await call('/api/admin/settings');
@@ -3035,6 +3203,18 @@ async function loadAdmin(){
     $('gGuild').innerHTML = '<option>السيرفر</option>'; $('gGuild').disabled = true; $('gRolesWrap').classList.add('hide');
   } catch {}
 }
+$('clanSave').onclick = async () => {
+  try { await call('/api/admin/settings', { clan: { name: $('clanName').value.trim(), motto: $('clanMotto').value.trim() } }); SFX.success(); toast('تم حفظ الهوية', 'ok'); refresh(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
+$('annColor').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; SFX.click(); document.querySelectorAll('#annColor button').forEach(x => x.classList.toggle('act', x === b)); };
+$('annPost').onclick = async () => {
+  const text = $('annText').value.trim(); if (!text) return toast('اكتب نص الإعلان', 'bad');
+  const color = (document.querySelector('#annColor button.act') || {}).dataset ? document.querySelector('#annColor button.act').dataset.c : 'gold';
+  try { await call('/api/admin/settings', { announcement: { text, color } }); SFX.success(); toast('تم نشر الإعلان', 'ok'); refresh(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
+$('annClear').onclick = async () => {
+  try { await call('/api/admin/settings', { announcement: null }); $('annText').value = ''; toast('تم إلغاء الإعلان'); refresh(); } catch (e) { if (e.message) toast(e.message, 'bad'); }
+};
 $('thmDef').onclick = async (e) => {
   const b = e.target.closest('.thm'); if (!b) return;
   try { await call('/api/admin/settings', { theme: b.dataset.t }); Theme.setServerDefault(b.dataset.t); SFX.success(); toast('تم تحديد الثيم الافتراضي', 'ok'); } catch (er) { if (er.message) toast(er.message, 'bad'); }
@@ -3131,7 +3311,7 @@ async function boot(afterLogin){
 (async () => {
   const qs = new URLSearchParams(location.search);
   const minSplash = new Promise(r => setTimeout(r, 1900));
-  try { const pb = await (await fetch('/api/public', { credentials: 'same-origin' })).json(); if (pb && pb.theme) Theme.setServerDefault(pb.theme); } catch {}
+  try { const pb = await (await fetch('/api/public', { credentials: 'same-origin' })).json(); if (pb && pb.theme) Theme.setServerDefault(pb.theme); if (pb && pb.clanName !== undefined) Theme.setClan(pb.clanName, pb.clanMotto); } catch {}
   let ok = false, mode = 'login';
   if (qs.get('step') === 'pass') mode = 'pass';
   else if (qs.get('denied')) mode = 'denied';
