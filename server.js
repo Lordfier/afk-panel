@@ -38,6 +38,37 @@ function nowLocal() {
 const hm = (s) => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || '')); return m ? (+m[1]) * 60 + (+m[2]) : null; };
 const UNIT_MS = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
 const UNIT_AR = { s: 'ثانية', m: 'دقيقة', h: 'ساعة', d: 'يوم' };
+function dayKeyFor(ts) {
+  const f = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const p = Object.fromEntries(f.formatToParts(new Date(ts)).map((x) => [x.type, x.value]));
+  return p.year + '-' + p.month + '-' + p.day;
+}
+function streakDays(daily) {
+  if (!daily) return 0;
+  let n = 0;
+  for (let i = 0; i < 400; i++) {
+    if ((daily[dayKeyFor(Date.now() - i * 86400000)] || 0) > 0) n++; else break;
+  }
+  return n;
+}
+function last30(daily) {
+  const out = [];
+  for (let i = 29; i >= 0; i--) { const k = dayKeyFor(Date.now() - i * 86400000); out.push({ d: k, m: (daily && daily[k]) || 0 }); }
+  return out;
+}
+// ---------------- achievements ----------------
+const BADGE_DEFS = [
+  { id: 'first_hour', test: (s) => s.totalMs >= 3600000 },
+  { id: 'day1', test: (s) => s.totalMs >= 86400000 },
+  { id: 'streak3', test: (s) => streakDays(s.daily) >= 3 },
+  { id: 'week1', test: (s) => streakDays(s.daily) >= 7 },
+  { id: 'month1', test: (s) => streakDays(s.daily) >= 30 },
+  { id: 'perfect_day', test: (s) => Object.values(s.daily || {}).some((v) => v >= 23 * 3600000) },
+  { id: 'legend', test: (s) => s.totalMs >= 500 * 3600000 },
+];
+function computeBadges(stats) {
+  return BADGE_DEFS.filter((b) => { try { return b.test(stats); } catch { return false; } }).map((b) => b.id);
+}
 function normDelay(d) {
   const u = d && UNIT_MS[d.u] ? d.u : 's';
   let v = Math.floor(Number(d && d.v));
@@ -146,7 +177,9 @@ class Account {
     this.customText = cfg.customText || '';
     this.customEmoji = cfg.customEmoji || '';
     this.schedule = cfg.schedule || { on: false, start: '20:00', end: '04:00' };
-    this.stats = cfg.stats || { totalMs: 0, dayKey: '', dayMs: 0 };
+    this.stats = cfg.stats || { totalMs: 0, dayKey: '', dayMs: 0, daily: {}, badges: [] };
+    if (!this.stats.daily) this.stats.daily = {};
+    if (!this.stats.badges) this.stats.badges = computeBadges(this.stats);
     this.rejoinDelay = normDelay(cfg.rejoinDelay || { v: 5, u: 's' });
     this.rejoinAt = Number(cfg.rejoinAt) || 0;
     this.yieldToMe = cfg.yieldToMe !== false;
@@ -176,7 +209,8 @@ class Account {
       running: this.running, status: this.status, inVoice: this.inVoice,
       presence: this.presence, customText: this.customText, customEmoji: this.customEmoji, schedule: this.schedule,
       rejoinDelay: this.rejoinDelay, rejoinAt: this.running ? this.rejoinAt : 0,
-      stats: { totalMs: this.stats.totalMs, dayMs: this.stats.dayKey === today ? this.stats.dayMs : 0, since: this.voiceSince },
+      stats: { totalMs: this.stats.totalMs, dayMs: this.stats.dayKey === today ? this.stats.dayMs : 0, since: this.voiceSince,
+        daily: last30(this.stats.daily), badges: this.stats.badges || [] },
       owner: this.owner, yieldToMe: this.yieldToMe, yielded: this.running && this.yielded,
     };
     if (withOwner) {
@@ -193,6 +227,11 @@ class Account {
     const day = nowLocal().day;
     if (this.stats.dayKey !== day) { this.stats.dayKey = day; this.stats.dayMs = 0; }
     this.stats.dayMs += d; this.stats.totalMs += d;
+    if (!this.stats.daily) this.stats.daily = {};
+    this.stats.daily[day] = (this.stats.daily[day] || 0) + d;
+    const keys = Object.keys(this.stats.daily);
+    if (keys.length > 70) { keys.sort(); for (const k of keys.slice(0, keys.length - 70)) delete this.stats.daily[k]; }
+    this.stats.badges = computeBadges(this.stats);
   }
   setInVoice(v) {
     if (v === this.inVoice) return;
@@ -1238,9 +1277,11 @@ const PAGE = `<!doctype html>
   .eye .spikes{transform-origin:50px 50px;animation:spin 40s linear infinite}
   @keyframes blink{0%,93%,100%{transform:scaleX(1)}95%{transform:scaleX(.2)}}
   @keyframes spin{to{transform:rotate(360deg)}}
-  .gtext{font-family:var(--fd);font-weight:900;
-    background:linear-gradient(180deg,var(--shine) 0%,var(--gold2) 30%,var(--gold) 58%,var(--gold3) 100%);
-    -webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 0 16px rgba(var(--acc-rgb),.3))}
+  .gtext{font-family:var(--fd);font-weight:900;background-size:160% 160%;
+    background-image:linear-gradient(115deg,var(--gold3) 0%,var(--gold) 20%,var(--gold2) 38%,var(--shine) 48%,var(--gold2) 58%,var(--gold) 76%,var(--gold3) 100%);
+    -webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 0 16px rgba(var(--acc-rgb),.3));
+    animation:shimmer 7s ease-in-out infinite}
+  @keyframes shimmer{0%,100%{background-position:0% 50%}50%{background-position:100% 50%}}
 
   .panel{position:relative;background:linear-gradient(160deg,var(--panel),var(--panel2));border:1px solid var(--line);
     border-radius:var(--r);padding:20px;box-shadow:0 14px 50px rgba(0,0,0,.6),inset 0 1px 0 rgba(var(--hi-rgb),.06);
@@ -1313,14 +1354,14 @@ const PAGE = `<!doctype html>
 
   .sechead{display:flex;align-items:center;gap:10px;margin:2px 4px 14px;color:var(--gold);font-weight:800}
   .sechead:after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--line2),transparent)}
-  #list{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:16px}
+  #list{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:16px;perspective:1400px}
   .empty{grid-column:1/-1;text-align:center;padding:44px 20px;color:var(--mut)}
   .empty .eye{width:70px;height:70px;margin:0 auto 10px;opacity:.55}
 
   /* ---- account card ---- */
-  .acard{position:relative;border-radius:var(--r);padding:1px;background:var(--line);
-    animation:rise .6s cubic-bezier(.2,.9,.2,1) both;animation-delay:calc(var(--i,0) * 70ms);transition:transform .25s}
-  .acard:hover{transform:translateY(-3px)}
+  .acard{position:relative;border-radius:var(--r);padding:1px;background:var(--line);transform-style:preserve-3d;--rx:0deg;--ry:0deg;
+    animation:rise .6s cubic-bezier(.2,.9,.2,1) both;animation-delay:calc(var(--i,0) * 70ms);transition:transform .2s ease-out, box-shadow .25s}
+  .acard:hover{transform:translateY(-3px) rotateX(var(--rx)) rotateY(var(--ry));box-shadow:0 20px 50px rgba(0,0,0,.5)}
   .acard.live{background:conic-gradient(from var(--ang), transparent 0deg, var(--ember) 60deg, var(--gold2) 110deg, transparent 170deg, transparent 190deg, var(--ember) 250deg, var(--gold2) 300deg, transparent 360deg);
     animation:rise .6s cubic-bezier(.2,.9,.2,1) both, spinb 4s linear infinite;box-shadow:0 0 30px rgba(var(--acc-rgb),.22)}
   @keyframes spinb{to{--ang:360deg}}
@@ -1669,6 +1710,29 @@ const PAGE = `<!doctype html>
   .lbinfo{flex:1;min-width:0}
   .lbinfo b{display:block;font-size:14px}
   .lbhrs{font-family:var(--fd2),'Cairo',sans-serif;color:var(--gold2);font-weight:800;flex:none;font-size:13px}
+
+  /* ================= ACHIEVEMENTS: HEATMAP + BADGES ================= */
+  .achvw{margin-top:12px}
+  .heat{display:flex;gap:2px;flex-wrap:wrap;margin-bottom:8px}
+  .heat i{width:7px;height:15px;border-radius:2px;background:rgba(255,255,255,.055);flex:none}
+  .heat i.hl1{background:rgba(var(--acc-rgb),.28)}
+  .heat i.hl2{background:rgba(var(--acc-rgb),.5)}
+  .heat i.hl3{background:rgba(var(--acc-rgb),.75)}
+  .heat i.hl4{background:var(--gold2);box-shadow:0 0 6px rgba(var(--gold-rgb),.7)}
+  .badges{display:flex;gap:6px;flex-wrap:wrap}
+  .badge{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-size:13px;line-height:1;
+    background:rgba(0,0,0,.35);border:1px solid var(--line);color:var(--dim);filter:grayscale(1) brightness(.7);opacity:.4;transition:.25s;cursor:default}
+  .badge.on{filter:none;opacity:1;border-color:var(--gold);background:rgba(var(--gold-rgb),.16);box-shadow:0 0 10px rgba(var(--gold-rgb),.35)}
+  .badge.on:hover{transform:scale(1.15)}
+
+  /* ================= ACHIEVEMENT TOASTS ================= */
+  .toastwrap{position:fixed;top:18px;inset-inline-end:18px;z-index:60;display:flex;flex-direction:column;gap:10px;pointer-events:none;max-width:280px}
+  .achv{background:linear-gradient(160deg,var(--panel),var(--panel2));border:1px solid var(--gold);border-radius:14px;padding:12px 18px;
+    box-shadow:0 14px 40px rgba(0,0,0,.6),0 0 24px rgba(var(--gold-rgb),.35);opacity:0;transform:translateY(-12px) scale(.95);
+    transition:opacity .4s cubic-bezier(.2,.9,.2,1),transform .4s cubic-bezier(.2,.9,.2,1)}
+  .achv.in{opacity:1;transform:none}
+  .achv b{display:block;color:var(--gold2);font-weight:900;font-size:13px}
+  .achv span{display:block;color:var(--mut);font-size:12px;margin-top:2px}
 
   /* ================= ANNOUNCEMENT BANNER ================= */
   #announce{display:flex;align-items:center;gap:10px;padding:10px 16px;margin-bottom:12px;border-radius:12px;border:1px solid var(--line2);background:rgba(var(--gold-rgb),.1);color:var(--gold2);font-size:13px;font-weight:700}
@@ -2127,6 +2191,46 @@ function tierOf(ms){
 function tierChip(ms, withHours){
   const t = tierOf(ms);
   return '<span class="tier t' + t.idx + '" title="' + Math.floor(t.hours) + ' ساعة">' + esc(t.name) + (withHours ? ' · ' + Math.floor(t.hours) + 'س' : '') + '</span>';
+}
+
+/* ================= ACHIEVEMENTS (mirrors backend BADGE_DEFS) ================= */
+const BADGE_INFO = {
+  first_hour: { n: 'أول ساعة', h: 'ساعة تشغيل كاملة', i: '⏱' },
+  day1: { n: 'يوم كامل', h: '24 ساعة تشغيل إجمالي', i: '🌙' },
+  streak3: { n: 'ثلاثية', h: '3 أيام متتالية فيها تشغيل', i: '🔥' },
+  week1: { n: 'أسبوع بلا توقف', h: '7 أيام متتالية فيها تشغيل', i: '⚡' },
+  month1: { n: 'شهر أسطوري', h: '30 يوم متتالي فيها تشغيل', i: '👑' },
+  perfect_day: { n: 'يوم مثالي', h: '23 ساعة في يوم واحد', i: '✦' },
+  legend: { n: 'أسطورة حية', h: '500 ساعة تشغيل إجمالي', i: '★' },
+};
+const BADGE_ORDER = ['first_hour', 'day1', 'streak3', 'week1', 'month1', 'perfect_day', 'legend'];
+function badgeShelf(unlocked){
+  const u = new Set(unlocked || []);
+  return '<div class="badges">' + BADGE_ORDER.map((id) => {
+    const b = BADGE_INFO[id], on = u.has(id);
+    return '<span class="badge' + (on ? ' on' : '') + '" title="' + esc(b.n) + ' — ' + esc(b.h) + '">' + b.i + '</span>';
+  }).join('') + '</div>';
+}
+function heatStrip(daily){
+  if (!daily || !daily.length) return '';
+  const max = Math.max(3600000, ...daily.map((d) => d.m));
+  return '<div class="heat">' + daily.map((d) => {
+    const lvl = d.m <= 0 ? 0 : Math.min(4, 1 + Math.floor((d.m / max) * 3));
+    const hrs = (d.m / 3600000).toFixed(1);
+    return '<i class="hl' + lvl + '" title="' + d.d + ' · ' + hrs + 'س"></i>';
+  }).join('') + '</div>';
+}
+// toast + confetti burst for level-ups / unlocked badges
+let _toastWrap = null;
+function achvToast(title, sub){
+  if (!_toastWrap) { _toastWrap = document.createElement('div'); _toastWrap.className = 'toastwrap'; document.body.appendChild(_toastWrap); }
+  const el = document.createElement('div'); el.className = 'achv';
+  el.innerHTML = '<b>' + esc(title) + '</b><span>' + esc(sub || '') + '</span>';
+  _toastWrap.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('in'));
+  setTimeout(() => { el.classList.remove('in'); setTimeout(() => el.remove(), 500); }, 4200);
+  if (window.emberBurst) window.emberBurst(innerWidth / 2, innerHeight * .25, 110);
+  try { SFX.success(); } catch {}
 }
 const Theme = (function(){
   let cur = 'falcon', local = null, serverDef = 'falcon', clanName = '', clanMotto = '';
@@ -2700,8 +2804,25 @@ function render(){
       if (p.status !== 'invalid token' && a.status === 'invalid token') { SFX.error(); toast('توكن ' + a.username + ' صار غير صالح', 'bad'); }
     }
     prev[a.id] = { inVoice: a.inVoice, status: a.status };
+    checkAchievements(a);
   });
   tick();
+}
+
+// level-up / new-badge detection, persisted per device so a toast fires only once when it actually unlocks
+function checkAchievements(a){
+  try {
+    const key = 'falcon_ach_' + a.id;
+    let old = null; try { old = JSON.parse(localStorage.getItem(key) || 'null'); } catch {}
+    const tier = tierOf(a.stats.totalMs).idx, badges = a.stats.badges || [];
+    if (old) {
+      if (tier > old.tier) achvToast('🎉 ترقية رتبة: ' + a.username, tierOf(a.stats.totalMs).name);
+      badges.filter(b => !old.badges.includes(b)).forEach(id => {
+        const b = BADGE_INFO[id]; achvToast('إنجاز جديد: ' + a.username, b ? b.n : id);
+      });
+    }
+    localStorage.setItem(key, JSON.stringify({ tier, badges }));
+  } catch {}
 }
 
 function buildCard(a){
@@ -2716,6 +2837,7 @@ function buildCard(a){
       '</div>' +
       '<div class="room">' + ico('spk') + '<div class="txt"><div class="rn"></div><div class="gn"></div></div><div class="eq"><i></i><i></i><i></i></div></div>' +
       '<div class="up"><div><b class="u1">--:--:--</b><span>الحين</span></div><div><b class="u2">0د</b><span>اليوم</span></div><div><b class="u3">0د</b><span>المجموع</span></div></div>' +
+      '<div class="achvw hide"></div>' +
       '<div class="chips"></div>' +
       '<div class="toggles">' +
         '<label class="tg" data-k="autoRejoin"><span class="switch"><input type="checkbox"><i></i></span>رجوع تلقائي</label>' +
@@ -2770,6 +2892,9 @@ function updateCard(el, a){
   q('.cs').classList.toggle('hide', !a.customEmoji && !a.customText);
   q('.ownerw').innerHTML = a.ownerName ? '<span class="owner">' + ico('users') + esc(a.ownerName) + '</span>' : '';
   q('.tierw').innerHTML = a.stats.totalMs > 0 ? tierChip(a.stats.totalMs) : '';
+  const achvw = q('.achvw');
+  if (a.stats.totalMs > 0) { achvw.classList.remove('hide'); achvw.innerHTML = heatStrip(a.stats.daily) + badgeShelf(a.stats.badges); }
+  else achvw.classList.add('hide');
   q('.rn').textContent = a.target ? (a.target.channelName || a.target.channelId) : 'ما اخترت روم';
   q('.gn').textContent = a.target ? (a.target.guildName || '') : 'اضغط "اختيار روم"';
   el.querySelectorAll('.tg').forEach(tg => {
@@ -3298,6 +3423,22 @@ $('sndBtn').onclick = () => { const m = SFX.toggle(); updSndBtn(); if (!m) { SFX
 
 function announceLogin(){ try { localStorage.setItem('draco_login', String(Date.now())); } catch {} }
 addEventListener('storage', (e) => { if (e.key === 'draco_login') location.reload(); });
+
+/* ---- subtle 3D tilt on account cards (pointer / mouse only) ---- */
+(() => {
+  const list = $('list'); if (!list) return;
+  let active = null;
+  list.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') return;
+    const card = e.target.closest('.acard'); if (!card) { if (active) { active.style.setProperty('--rx', '0deg'); active.style.setProperty('--ry', '0deg'); active = null; } return; }
+    const r = card.getBoundingClientRect();
+    const px = (e.clientX - r.left) / r.width - .5, py = (e.clientY - r.top) / r.height - .5;
+    card.style.setProperty('--ry', (px * 9).toFixed(2) + 'deg');
+    card.style.setProperty('--rx', (-py * 9).toFixed(2) + 'deg');
+    active = card;
+  });
+  list.addEventListener('pointerleave', () => { if (active) { active.style.setProperty('--rx', '0deg'); active.style.setProperty('--ry', '0deg'); active = null; } });
+})();
 
 /* ================= BOOT ================= */
 async function boot(afterLogin){
